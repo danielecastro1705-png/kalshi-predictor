@@ -470,6 +470,8 @@ def db():
             p REAL);
         CREATE TABLE IF NOT EXISTS finals2 (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER, minute INTEGER,
             p REAL, called INTEGER, thr REAL);
+        CREATE TABLE IF NOT EXISTS practice (ticker TEXT, asset TEXT, minute INTEGER, ts INTEGER, p REAL,
+            PRIMARY KEY (ticker, minute));
     """)
     return con
 
@@ -894,6 +896,9 @@ def load_model(asset, with_pipe=False):
     return m
 
 
+PRACTICE_MINUTES = (3, 6)
+
+
 def predict_final(model, p_stat, p_mkt, feats):
     """Probability of UP from the model the backtest picked (falls back to the 3-input blend)."""
     if not model or p_mkt is None or not np.isfinite(p_mkt):
@@ -1147,6 +1152,10 @@ class Poller:
             called = 1 if (not tgt) or (thr is not None and conf >= thr) else 0
             con.execute("INSERT OR IGNORE INTO finals2 VALUES (?,?,?,?,?,?,?)",
                         (mk["ticker"], asset, int(now), fm, p_final, called, thr))
+        for pm in PRACTICE_MINUTES:   # practice calls: display/grading only, never used for the real call
+            if pm * 60 <= now - mk["open"] <= pm * 60 + 90:
+                con.execute("INSERT OR IGNORE INTO practice VALUES (?,?,?,?,?)",
+                            (mk["ticker"], asset, pm, int(now), p_final))
         if 60 <= now - mk["open"] <= 120:
             con.execute("INSERT OR IGNORE INTO openings VALUES (?,?,?,?,?,?)",
                         (mk["ticker"], asset, int(now), p_stat, p_mkt, p_blend))
@@ -1164,11 +1173,12 @@ class Poller:
         con.commit()
         op = con.execute("SELECT p_stat, p_mkt, p_blend FROM openings WHERE ticker=?", (mk["ticker"],)).fetchone()
         fin = con.execute("SELECT p, minute, called, thr FROM finals2 WHERE ticker=?", (mk["ticker"],)).fetchone()
+        prac = con.execute("SELECT minute, p FROM practice WHERE ticker=? ORDER BY minute", (mk["ticker"],)).fetchall()
         con.close()
         self._set(ready=True, no_market=False, t=now, price=price, src=src, offset=offset, sigma=sigma,
                   strike=K, close=mk["close"], open=mk["open"], ticker=mk["ticker"], S=S,
                   p_stat=p_stat, p_mkt=p_mkt, p_blend=p_blend, p_final=p_final,
-                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, training=self.training,
+                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, practice=prac, training=self.training,
                   kind=(model or {}).get("kind", "blend"))
 
 
@@ -1428,6 +1438,15 @@ def app():
                 else:
                     st.caption("Final call for this window was missed (app wasn't open at the lock time). "
                                "The next window will have one.")
+            prac = stt.get("practice") or []
+            if prac:
+                bits = [f"min {int(m)}: {'UP' if p >= 0.5 else 'DOWN'} {max(p, 1 - p):.0%}" for m, p in prac]
+                sides = [p >= 0.5 for _, p in prac]
+                if fin:
+                    sides.append(fin[0] >= 0.5)
+                flip = len(set(sides)) > 1
+                st.caption("Practice calls (not used for the final call): " + " · ".join(bits) +
+                           ("  ·  ⚠️ flipped — choppy window" if flip else "  ·  steady"))
             if stt.get("training"):
                 st.caption(f"Training on the last {TRAIN_DAYS} days of Kalshi results in the background (≈5–8 min)…")
 
@@ -1459,6 +1478,31 @@ def app():
                             (f"  ·  {skipped} skipped as too close" if skipped else ""))
             else:
                 st.caption("Scorecard: results show up here a few minutes after each window closes.")
+            try:
+                con = db()
+                pr = pd.read_sql_query(
+                    "SELECT p.ticker, p.minute, p.p, r.y FROM practice p JOIN results r ON p.ticker=r.ticker "
+                    "WHERE p.asset=? AND r.y>=0 ORDER BY p.ts DESC LIMIT 200", con, params=(asset,))
+                f9 = pd.read_sql_query(
+                    "SELECT f.ticker, f.p, f.called, r.y FROM finals2 f JOIN results r ON f.ticker=r.ticker "
+                    "WHERE f.asset=? AND r.y>=0 ORDER BY f.ts DESC LIMIT 100", con, params=(asset,))
+                con.close()
+            except Exception:  # noqa: BLE001
+                pr, f9 = pd.DataFrame(), pd.DataFrame()
+            if len(pr):
+                pr["ok"] = (pr["p"] >= 0.5) == (pr["y"] == 1)
+                parts = [f"min {int(m)}: {g['ok'].mean():.0%} ({len(g)})" for m, g in pr.groupby("minute")]
+                if len(f9):
+                    parts.append(f"final: {((f9['p'] >= 0.5) == (f9['y'] == 1)).mean():.0%} ({len(f9)})")
+                    psets = pr.assign(up=pr["p"] >= 0.5).groupby("ticker")["up"].agg(set)
+                    f9 = f9[f9["ticker"].isin(psets.index)].copy()
+                    f9["flip"] = [len(psets[t] | {p >= 0.5}) > 1 for t, p in zip(f9["ticker"], f9["p"])]
+                    f9["ok"] = (f9["p"] >= 0.5) == (f9["y"] == 1)
+                    fl, st_ = f9[f9["flip"]], f9[~f9["flip"]]
+                    if len(fl) and len(st_):
+                        parts.append(f"final when steady {st_['ok'].mean():.0%} ({len(st_)}) vs flipped "
+                                     f"{fl['ok'].mean():.0%} ({len(fl)})")
+                st.caption("Practice-call accuracy (windows graded): " + " · ".join(parts))
 
             with st.expander("Details: model vs Kalshi, and betting value (optional)"):
                 x, y_, z = st.columns(3)
