@@ -55,7 +55,11 @@ TRAIN_DAYS = 14       # history used by automatic training
 KIND_NAMES = {"kalshi": "Kalshi's own price (it scored most accurate)",
               "blend": "Blend (stat model + Kalshi price + momentum)",
               "logit_all": "All features (logistic regression)",
-              "gbm": "All features (gradient boosting)"}
+              "gbm": "All features (gradient boosting)",
+              "logit_candle": "All features + candle patterns",
+              "late_blend": "Minute 7–10 specialist (blend)",
+              "late_logit": "Minute 7–10 specialist (all features + candles)"}
+PIPE_KINDS = ("logit_all", "gbm", "logit_candle", "late_logit")
 RETRAIN_HOURS = 24
 CONF_TARGETS = (0.80, 0.85, 0.90)   # "only call when at least this likely to be right"    # retrain automatically once the model is this old
 
@@ -543,10 +547,35 @@ def candle_feats(candles):
         "zmom15": np.log(c / c.shift(15)) / (sig * math.sqrt(15)),
         "lvolr": np.log((v5 + 1e-9) / (vbase + 1e-9)).clip(-3, 3),
         "lvreg": np.log(rv15 / sig).clip(-2, 2),
+        **candle_patterns(candles, sig),
     })
 
 
-def feat_matrix(df):
+CANDLE_COLS = ["body", "uwick", "lwick", "streak", "pos15", "rng5"]
+LATE = (7, 10)          # the "specialist" models are trained for (and used in) minutes 7-10
+
+
+def candle_patterns(candles, sig):
+    """Candle-shape features: body, wicks, up/down streak, where price sits in its 15-min range."""
+    o = candles["open"] if "open" in candles else candles["close"]
+    h = candles["high"] if "high" in candles else candles["close"]
+    l = candles["low"] if "low" in candles else candles["close"]
+    c = candles["close"]
+    scale = (sig * c).replace(0, np.nan)
+    up = np.sign(c.diff()).fillna(0)
+    streak = up.groupby((up != up.shift()).cumsum()).cumsum().clip(-6, 6)
+    hi15, lo15 = h.rolling(15, min_periods=5).max(), l.rolling(15, min_periods=5).min()
+    return {
+        "body": ((c - o) / scale).clip(-5, 5),
+        "uwick": ((h - np.maximum(o, c)) / scale).clip(0, 5),
+        "lwick": ((np.minimum(o, c) - l) / scale).clip(0, 5),
+        "streak": streak,
+        "pos15": ((c - lo15) / (hi15 - lo15).replace(0, np.nan) - 0.5).clip(-0.5, 0.5),
+        "rng5": ((h.rolling(5, min_periods=3).max() - l.rolling(5, min_periods=3).min()) / (scale * math.sqrt(5))).clip(0, 10),
+    }
+
+
+def feat_matrix(df, candles=False):
     f = lambda col, d=0.0: pd.to_numeric(df[col], errors="coerce").fillna(d).to_numpy() if col in df else np.full(len(df), d)
     hour = f("hour")
     return np.column_stack([
@@ -554,7 +583,8 @@ def feat_matrix(df):
         f("dmid1"), f("dmid3"), f("lvolr"), f("lvreg"), f("minute", 7) / 15,
         np.sin(2 * np.pi * hour / 24), np.cos(2 * np.pi * hour / 24),
         logit(f("p_iv", 0.5)) if "p_iv" in df else logit(f("p_stat", 0.5)),
-        f("pprem"), f("pmom1"), f("pmom3"), f("xex"), f("ivr")])
+        f("pprem"), f("pmom1"), f("pmom3"), f("xex"), f("ivr"),
+        *([f(cn) for cn in CANDLE_COLS] if candles else [])])
 
 
 def build_dataset(markets, candles, kc, extras=None):
@@ -602,6 +632,7 @@ def build_dataset(markets, candles, kc, extras=None):
                          "lvolr": fr["lvolr"], "lvreg": fr["lvreg"],
                          "pprem": fr["pprem"], "pmom1": fr["pmom1"], "pmom3": fr["pmom3"],
                          "xex": fr["xex"], "ivr": fr["ivr"], "iv_sigma": fr["iv_sigma"],
+                         **{cn: fr[cn] for cn in CANDLE_COLS},
                          "dmid1": dlogit(mk["ticker"], d, 60), "dmid3": dlogit(mk["ticker"], d, 180),
                          "hour": datetime.fromtimestamp(d, timezone.utc).hour, "y": mk["y"]})
     df = pd.DataFrame(rows)
@@ -698,50 +729,78 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
         return LogisticRegression(C=1.0, max_iter=1000).fit(X, d["y"])
 
     def make(kind):
-        if kind == "logit_all":
+        if kind in ("logit_all", "logit_candle", "late_logit"):
             return make_pipeline(StandardScaler(), LogisticRegression(C=0.3, max_iter=2000))
         return HistGradientBoostingClassifier(max_iter=250, learning_rate=0.04, max_leaf_nodes=15,
                                               min_samples_leaf=60, l2_regularization=1.0, random_state=0)
 
+    def islate(d):
+        return ((d["minute"] >= LATE[0]) & (d["minute"] <= LATE[1])).to_numpy()
+
+    def fit(kind, d):
+        if kind.startswith("late_"):
+            d = d[islate(d)]
+        if kind in ("blend", "late_blend"):
+            return fit_blend(d)
+        return make(kind).fit(feat_matrix(d, kind in ("logit_candle", "late_logit")), d["y"])
+
     def pred(kind, fitted, d):
-        if kind == "blend":
+        if kind in ("blend", "late_blend"):
             X = np.column_stack([logit(d["p_stat"]), logit(d["mid"]), d["zmom"]])
-            return fitted.predict_proba(X)[:, 1]
-        return fitted.predict_proba(feat_matrix(d))[:, 1]
+            p = fitted.predict_proba(X)[:, 1]
+        else:
+            p = fitted.predict_proba(feat_matrix(d, kind in ("logit_candle", "late_logit")))[:, 1]
+        if kind.startswith("late_"):                     # specialists only speak for minutes 7-10
+            p = np.where(islate(d), p, d["mid"].to_numpy())
+        return p
+
+    KINDS = ("blend", "logit_all", "gbm", "logit_candle", "late_blend", "late_logit")
 
     wtr = np.sort(tr["w"].unique())
     icut = wtr[int(len(wtr) * 0.8)]
     itr, iva = tr[tr["w"] < icut], tr[tr["w"] >= icut]
-    val = {"kalshi": logloss(iva["mid"], iva["y"])}
+    # Models are judged on minutes 7-10 of the validation slice: that is where the final call is made.
+    vl = islate(iva)
+    val = {"kalshi": logloss(iva["mid"][vl], iva["y"][vl])}
     inner = {}
-    for kind in ("blend", "logit_all", "gbm"):
-        f = fit_blend(itr) if kind == "blend" else make(kind).fit(feat_matrix(itr), itr["y"])
+    for kind in KINDS:
+        f = fit(kind, itr)
         inner[kind] = f
-        val[kind] = logloss(pred(kind, f, iva), iva["y"])
-    chosen = min(("kalshi", "blend", "logit_all", "gbm"), key=lambda k: val[k])
+        val[kind] = logloss(pred(kind, f, iva)[vl], iva["y"][vl])
+    chosen = min(("kalshi",) + KINDS, key=lambda k: val[k])
+    if chosen != "kalshi" and val[chosen] > val["kalshi"] - 0.002:
+        chosen = "kalshi"          # must beat Kalshi's own price by a clear margin, not by luck
     p_val = iva["mid"].to_numpy() if chosen == "kalshi" else pred(chosen, inner[chosen], iva)
 
     lr = fit_blend(tr)
     model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
-             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 3, "k_iv": k_iv}
+             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 4, "k_iv": k_iv}
     fitted = {"blend": lr}
-    for kind in ("logit_all", "gbm"):
-        fitted[kind] = make(kind).fit(feat_matrix(tr), tr["y"])
-    te["p_blend"] = pred("blend", lr, te)
-    te["p_all"] = pred("logit_all", fitted["logit_all"], te)
-    te["p_gbm"] = pred("gbm", fitted["gbm"], te)
-    te["p_best"] = te[{"kalshi": "mid", "blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]]
-    model["_pipe"] = fitted.get(chosen) if chosen in ("logit_all", "gbm") else None
+    for kind in KINDS[1:]:
+        fitted[kind] = fit(kind, tr)
+    COL = {"kalshi": "mid", "blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm",
+           "logit_candle": "p_candle", "late_blend": "p_lblend", "late_logit": "p_llogit"}
+    for kind in KINDS:
+        te[COL[kind]] = pred(kind, fitted[kind], te)
+    te["p_best"] = te[COL[chosen]]
+    lb = fitted["late_blend"]
+    model["late_coef"], model["late_intercept"] = lb.coef_[0].tolist(), float(lb.intercept_[0])
+    model["_pipe"] = fitted.get(chosen) if chosen in PIPE_KINDS else None
 
     # 3) Score on unseen later data
     names = {"mid": "Kalshi price", "p_stat": "Statistical model", "p_blend": "Blend (3 inputs)",
-             "p_all": "All features (logistic)", "p_gbm": "All features (gradient boosting)"}
-    chosen_col = {"kalshi": "mid", "blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]
+             "p_all": "All features (logistic)", "p_gbm": "All features (gradient boosting)",
+             "p_candle": "All features + candle patterns", "p_lblend": "Minute 7–10 specialist (blend)",
+             "p_llogit": "Minute 7–10 specialist (all + candles)"}
+    chosen_col = COL[chosen]
+    t89 = te[(te["minute"] >= 8) & (te["minute"] <= 9)]
     scores = pd.DataFrame([{
         "Model": names[c] + ("  ← IN USE" if c == chosen_col else ""),
         "Brier (lower=better)": brier(te[c], te["y"]),
         "Log loss (lower=better)": logloss(te[c], te["y"]),
-        "Accuracy": float(np.mean((te[c] > .5) == te["y"]))} for c in names])
+        "Accuracy": float(np.mean((te[c] > .5) == te["y"])),
+        "Accuracy at min 8–9": float(np.mean((t89[c] > .5) == t89["y"])) if len(t89) else np.nan,
+        "Log loss at min 8–9": logloss(t89[c], t89["y"]) if len(t89) else np.nan} for c in names])
     diff = (te["mid"] - te["y"]) ** 2 - (te["p_best"] - te["y"]) ** 2   # >0 means chosen model better
     d_lo, d_hi = bootstrap_mean_ci(diff, te["w"])
 
@@ -825,7 +884,7 @@ def load_model(asset, with_pipe=False):
             m = json.load(f)
     except (OSError, ValueError):
         return None
-    if with_pipe and m.get("kind", "blend") in ("logit_all", "gbm"):
+    if with_pipe and m.get("kind", "blend") in PIPE_KINDS:
         try:
             import pickle
             with open(model_path(asset) + ".pkl", "rb") as f:
@@ -839,11 +898,18 @@ def predict_final(model, p_stat, p_mkt, feats):
     """Probability of UP from the model the backtest picked (falls back to the 3-input blend)."""
     if not model or p_mkt is None or not np.isfinite(p_mkt):
         return None
-    if model.get("kind") == "kalshi":
+    kind = model.get("kind", "blend")
+    if kind == "kalshi":
         return float(p_mkt)
-    if model.get("kind", "blend") in ("logit_all", "gbm") and model.get("_pipe") is not None:
+    if kind.startswith("late_") and not (LATE[0] <= feats.get("minute", 0) < LATE[1] + 1):
+        return float(p_mkt)                       # specialist only covers minutes 7-10
+    if kind == "late_blend" and model.get("late_coef"):
+        return blend_prob({"coef": model["late_coef"], "intercept": model["late_intercept"]},
+                          p_stat, p_mkt, feats.get("zmom5", 0.0))
+    if kind in PIPE_KINDS and model.get("_pipe") is not None:
         row = pd.DataFrame([{**feats, "p_stat": p_stat, "mid": p_mkt}])
-        return float(model["_pipe"].predict_proba(feat_matrix(row))[0, 1])
+        row["minute"] = row["minute"].astype(float).apply(math.floor)
+        return float(model["_pipe"].predict_proba(feat_matrix(row, kind in ("logit_candle", "late_logit")))[0, 1])
     return blend_prob(model, p_stat, p_mkt, feats.get("zmom5", 0.0))
 
 
@@ -960,7 +1026,7 @@ class Poller:
             try:
                 age = now - pd.Timestamp(meta["trained_at"]).timestamp()
                 stale = (age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta
-                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 3)
+                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 4)
             except Exception:  # noqa: BLE001
                 stale = True
         if (meta is None or stale) and not self.training and now - aux.get("train_try", 0) > 600:
@@ -975,6 +1041,11 @@ class Poller:
             aux["lvolr"] = float(np.nan_to_num(cf["lvolr"].iloc[-1]))
             aux["lvreg"] = float(np.nan_to_num(cf["lvreg"].iloc[-1]))
             aux["c"] = c
+            try:
+                cp = candle_feats(c).iloc[-1]
+                aux["cpat"] = {k: float(np.nan_to_num(cp.get(k, 0.0))) for k in CANDLE_COLS}
+            except Exception:  # noqa: BLE001
+                aux["cpat"] = {}
             ex = extra_sources(asset, now - 3 * 3600, now + 60)
             ef = extra_feats(c, ex)
             last = ef.ffill().iloc[-1] if len(ef) else pd.Series(dtype=float)
@@ -1042,7 +1113,7 @@ class Poller:
         feats = {"zmom1": zm(1), "zmom5": zm(5), "zmom15": zm(15), "dmid1": dmid(60), "dmid3": dmid(180),
                  "lvolr": aux.get("lvolr", 0.0), "lvreg": aux.get("lvreg", 0.0),
                  "minute": (now - mk["open"]) / 60, "hour": datetime.fromtimestamp(now, timezone.utc).hour,
-                 **aux.get("xf", {})}
+                 **aux.get("xf", {}), **aux.get("cpat", {})}
         if model and model.get("k_iv") and aux.get("iv_sigma"):
             feats["p_iv"] = settle_prob(S, K, tau, aux["iv_sigma"], model["k_iv"], obs_avg)
         else:
@@ -1464,7 +1535,8 @@ def app():
             m = res["model"]
             st.markdown(f"**Trained on {m['train_windows']:,} contracts, tested on {m['test_windows']:,} newer contracts.**")
             st.dataframe(res["scores"].style.format({"Brier (lower=better)": "{:.4f}",
-                         "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}"}), hide_index=True)
+                         "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}",
+                             "Accuracy at min 8–9": "{:.1%}", "Log loss at min 8–9": "{:.4f}"}), hide_index=True)
             lo, hi = m["brier_gain_ci"]
             if m["validated"]:
                 st.success("Verdict: the V7 blend beat Kalshi's price, and paper trades were profitable after fees "
@@ -1493,7 +1565,8 @@ def app():
                         f"{model.get('test_windows', '?')} newer ones. Retrains automatically every {RETRAIN_HOURS}h.")
             if model.get("scores"):
                 st.dataframe(pd.DataFrame(model["scores"]).style.format({"Brier (lower=better)": "{:.4f}",
-                             "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}"}), hide_index=True)
+                             "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}",
+                             "Accuracy at min 8–9": "{:.1%}", "Log loss at min 8–9": "{:.4f}"}), hide_index=True)
             if model.get("conf_table"):
                 st.markdown("**Only calling when confident** (threshold picked on older data, scored on unseen newer data)")
                 st.dataframe(pd.DataFrame(model["conf_table"]).query("Minute >= 6 and Minute <= 11").style.format(
