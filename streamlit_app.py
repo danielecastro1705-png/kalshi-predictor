@@ -288,6 +288,28 @@ def deribit_perp_candles(start_ts, end_ts):
     return pd.concat(frames).drop_duplicates("end").set_index("end").sort_index().astype(float)
 
 
+KRAKEN_FUT = "https://futures.kraken.com/api/charts/v1"
+
+
+def kraken_futures_candles(start_ts, end_ts):
+    """BTC perpetual futures (Kraken Futures PF_XBTUSD) 1-minute trade candles, index = candle end time."""
+    start_ts, end_ts = int(start_ts), int(end_ts)
+    rows, t, step = [], start_ts, 12 * 3600
+    while t < end_ts:
+        e = min(t + step, end_ts)
+        j = get_json(f"{KRAKEN_FUT}/trade/PF_XBTUSD/1m", {"from": t, "to": e}, tries=2, timeout=10)
+        for c in j.get("candles", []):
+            ts = int(c["time"])
+            ts = ts // 1000 if ts > 10**12 else ts
+            rows.append((ts + 60, fnum(c.get("close")), fnum(c.get("volume"), 0.0)))
+        t = e
+        time.sleep(0.1)
+    if not rows:
+        raise RuntimeError("Kraken Futures returned no candles")
+    return (pd.DataFrame(rows, columns=["end", "close", "volume"]).drop_duplicates("end")
+            .set_index("end").sort_index().astype(float))
+
+
 def deribit_dvol(start_ts, end_ts):
     """DVOL: Deribit's 30-day implied volatility index for BTC (annualized %), 1-minute closes."""
     start_ts, end_ts = int(start_ts), int(end_ts)
@@ -310,15 +332,28 @@ def extra_sources(asset, start_ts, end_ts):
     """Extra real-time context: BTC futures (Deribit), implied volatility (DVOL), second exchange
     (Bitstamp). Any source that fails is skipped and its features become 0."""
     out = {}
-    for name, fn in (("perp", lambda: deribit_perp_candles(start_ts, end_ts)),
+    blocked = _SHARED.__dict__.setdefault("blocked", {})     # source -> retry-after time (403s etc.)
+    labels = {"kfut": "Kraken Futures", "perp": "Deribit futures", "dvol": "Deribit DVOL",
+              "bstamp": "Bitstamp candles"}
+    for name, fn in (("kfut", lambda: kraken_futures_candles(start_ts, end_ts)),
+                     ("perp", lambda: deribit_perp_candles(start_ts, end_ts)),
                      ("dvol", lambda: deribit_dvol(start_ts, end_ts)),
                      ("bstamp", lambda: _bitstamp_candles(ASSETS[asset]["bitstamp"], start_ts, end_ts))):
+        if name == "perp" and "kfut" in out:
+            continue                                  # one futures source is enough
+        if time.time() < blocked.get(name, 0):
+            continue
         try:
             out[name] = fn()
-            note({"perp": "Deribit futures", "dvol": "Deribit DVOL", "bstamp": "Bitstamp candles"}[name], True,
-                 f"{len(out[name])} minutes")
+            note(labels[name], True, f"{len(out[name])} minutes")
         except Exception as e:  # noqa: BLE001
-            note({"perp": "Deribit futures", "dvol": "Deribit DVOL", "bstamp": "Bitstamp candles"}[name], False, e)
+            msg = str(e)
+            if "403" in msg or "451" in msg or "Forbidden" in msg:
+                blocked[name] = time.time() + 6 * 3600   # blocked for this server: stop retrying for 6h
+                msg = "blocked for this server (skipping for 6h): " + msg
+            note(labels[name], False, msg)
+    if "kfut" in out:
+        out["perp"] = out.pop("kfut")
     return out
 
 
@@ -887,6 +922,7 @@ class Poller:
             res = run_backtest(build_dataset(mk, candles, kc, extras))
             save_model(self.asset, res["model"])
             self.aux["t"] = 0          # reload model on next step
+            backup_all(self.asset)
             note("Auto-training", True, "done")
         except Exception as e:  # noqa: BLE001
             note("Auto-training", False, e)
@@ -932,6 +968,10 @@ class Poller:
                 note("Kalshi settlements", False, e)
             aux["model"] = load_model(asset, with_pipe=True)
             aux["t"] = now
+        if gh_token() and now - aux.get("bk", now - BACKUP_EVERY + 120) > BACKUP_EVERY:
+            import threading
+            aux["bk"] = now
+            threading.Thread(target=backup_all, args=(asset,), daemon=True).start()
         if now - aux.get("bf", 0) > 60:
             try:
                 backfill_results(series)
@@ -1033,11 +1073,113 @@ class Poller:
                   kind=(model or {}).get("kind", "blend"))
 
 
+# ----------------------------------------------------------------------------------------------
+# Free persistence: back up the database and model to a "data" branch of the GitHub repo, and
+# restore them after Streamlit wipes the disk. Needs a GITHUB_TOKEN secret (Contents: read/write).
+# Uses a separate branch so backups never trigger a redeploy of the app.
+# ----------------------------------------------------------------------------------------------
+GH_REPO = "danielecastro1705-png/kalshi-predictor"
+GH_BRANCH = "data"
+BACKUP_EVERY = 900          # seconds
+KEEP_SNAPSHOT_DAYS = 5
+
+
+def gh_token():
+    return getattr(_SHARED, "token", None) or os.environ.get("GITHUB_TOKEN")
+
+
+def _gh(method, path, headers=None, **kw):
+    h = {"Authorization": f"Bearer {gh_token()}", "Accept": "application/vnd.github+json",
+         "X-GitHub-Api-Version": "2022-11-28"}
+    h.update(headers or {})
+    return requests.request(method, f"https://api.github.com/repos/{GH_REPO}/{path}", headers=h, timeout=60, **kw)
+
+
+def gh_ensure_branch():
+    if _gh("GET", f"git/ref/heads/{GH_BRANCH}").status_code == 200:
+        return
+    m = _gh("GET", "git/ref/heads/main")
+    m.raise_for_status()
+    r = _gh("POST", "git/refs", json={"ref": f"refs/heads/{GH_BRANCH}", "sha": m.json()["object"]["sha"]})
+    if r.status_code not in (200, 201, 422):
+        r.raise_for_status()
+
+
+def gh_put(name, data):
+    import base64
+    path = f"contents/backup/{name}"
+    r = _gh("GET", path, params={"ref": GH_BRANCH})
+    body = {"message": f"backup {name}", "content": base64.b64encode(data).decode(), "branch": GH_BRANCH}
+    if r.status_code == 200:
+        body["sha"] = r.json()["sha"]
+    r = _gh("PUT", path, json=body)
+    r.raise_for_status()
+
+
+def gh_get(name):
+    r = _gh("GET", f"contents/backup/{name}", params={"ref": GH_BRANCH},
+            headers={"Accept": "application/vnd.github.raw"})
+    return r.content if r.status_code == 200 else None
+
+
+def backup_all(asset="BTC"):
+    import gzip
+    if not gh_token():
+        return
+    try:
+        gh_ensure_branch()
+        con = db()
+        con.execute("DELETE FROM snapshots WHERE ts < ?", (int(time.time() - KEEP_SNAPSHOT_DAYS * 86400),))
+        con.commit()
+        tmp = DB_PATH + ".bak"
+        dst = sqlite3.connect(tmp)
+        con.backup(dst)
+        dst.close()
+        con.close()
+        with open(tmp, "rb") as f:
+            gh_put("v7_data.db.gz", gzip.compress(f.read(), 6))
+        os.remove(tmp)
+        for path in (model_path(asset), model_path(asset) + ".pkl"):
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    gh_put(os.path.basename(path), f.read())
+        note("GitHub backup", True, "saved")
+    except Exception as e:  # noqa: BLE001
+        note("GitHub backup", False, e)
+
+
+def restore_all(asset="BTC"):
+    """After a wipe: bring back the database (scorecard, history cache) and the trained model."""
+    import gzip
+    if not gh_token():
+        note("GitHub backup", False, "off: add GITHUB_TOKEN in the app's Secrets to keep data after restarts")
+        return
+    try:
+        got = []
+        if not os.path.exists(DB_PATH):
+            d = gh_get("v7_data.db.gz")
+            if d:
+                with open(DB_PATH, "wb") as f:
+                    f.write(gzip.decompress(d))
+                got.append("database")
+        for path in (model_path(asset), model_path(asset) + ".pkl"):
+            if not os.path.exists(path):
+                d = gh_get(os.path.basename(path))
+                if d:
+                    with open(path, "wb") as f:
+                        f.write(d)
+                    got.append(os.path.basename(path))
+        note("GitHub restore", True, ("restored " + ", ".join(got)) if got else "nothing to restore")
+    except Exception as e:  # noqa: BLE001
+        note("GitHub restore", False, e)
+
+
 def get_poller(asset):
     import threading
     lock = _SHARED.__dict__.setdefault("lock", threading.Lock())
     with lock:
         if asset not in _SHARED.pollers:
+            restore_all(asset)
             _SHARED.pollers[asset] = Poller(asset)
         return _SHARED.pollers[asset]
 
@@ -1052,6 +1194,10 @@ def app():
     st.title("Kalshi 15-Minute Predictor — V7")
 
     asset = "BTC"
+    try:
+        _SHARED.token = st.secrets.get("GITHUB_TOKEN") or _SHARED.__dict__.get("token")
+    except Exception:  # noqa: BLE001
+        pass
     model = load_model(asset)
     series, product = ASSETS[asset]["series"], ASSETS[asset]["product"]
     acc = (model or {}).get("acc_by_minute", {})
@@ -1083,6 +1229,8 @@ def app():
     with st.sidebar.expander("Advanced (betting-value settings)"):
         threshold = st.slider("Value needed to log a practice trade (¢)", 1, 10, 3) / 100
         contracts = st.number_input("Typical order size (contracts)", 1, 500, 10)
+    st.sidebar.caption("Saving data across restarts: " + ("**on** (GitHub backup every 15 min)" if gh_token()
+                       else "**off**. Add a GITHUB_TOKEN in Manage app → Settings → Secrets."))
     st.sidebar.caption("V7 only predicts. It never places orders.")
 
 
