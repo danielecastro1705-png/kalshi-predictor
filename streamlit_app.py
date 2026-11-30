@@ -35,9 +35,12 @@ from scipy.stats import norm
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
 ASSETS = {
-    "BTC": {"series": "KXBTC15M", "product": "BTC-USD"},
-    "ETH": {"series": "KXETH15M", "product": "ETH-USD"},
+    "BTC": {"series": "KXBTC15M", "product": "BTC-USD", "kraken": "XBTUSD", "bitstamp": "btcusd"},
+    "ETH": {"series": "KXETH15M", "product": "ETH-USD", "kraken": "ETHUSD", "bitstamp": "ethusd"},
 }
+KRAKEN = "https://api.kraken.com/0/public"
+BITSTAMP = "https://www.bitstamp.net/api/v2"
+STATUS = {}   # data source -> (ok, message, time); shown in the sidebar
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "v7_data.db")
 WINDOW = 900          # seconds per contract
@@ -53,11 +56,11 @@ _session.headers["User-Agent"] = "kalshi-v7-research"
 # ----------------------------------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------------------------------
-def get_json(url, params=None, tries=5):
+def get_json(url, params=None, tries=5, timeout=12):
     last = None
     for i in range(tries):
         try:
-            r = _session.get(url, params=params, timeout=12)
+            r = _session.get(url, params=params, timeout=timeout)
             if r.status_code == 429:
                 time.sleep(1.5 * (i + 1))
                 continue
@@ -146,6 +149,72 @@ def blend_prob(model, p_stat, p_mkt, zmom):
 # ----------------------------------------------------------------------------------------------
 # Data: Coinbase and Kalshi
 # ----------------------------------------------------------------------------------------------
+def note(source, ok, msg=""):
+    STATUS[source] = (ok, str(msg)[:160], time.strftime("%H:%M:%S", time.gmtime()))
+
+
+def _bitstamp_candles(pair, start_ts, end_ts, progress=None):
+    frames, t = [], int(start_ts)
+    total = max(1, end_ts - start_ts)
+    while t < end_ts:
+        j = get_json(f"{BITSTAMP}/ohlc/{pair}/", {"step": 60, "limit": 1000, "start": t}, tries=3, timeout=8)
+        rows = j.get("data", {}).get("ohlc", [])
+        if not rows:
+            break
+        df = pd.DataFrame(rows)
+        frames.append(df)
+        last = int(df["timestamp"].astype(int).max())
+        if last + 60 <= t:
+            break
+        t = last + 60
+        if progress:
+            progress(min(1.0, (t - start_ts) / total))
+        time.sleep(0.15)
+    if not frames:
+        raise RuntimeError("Bitstamp returned no candles")
+    df = pd.concat(frames).drop_duplicates("timestamp")
+    df["end"] = df["timestamp"].astype(int) + 60
+    df = df[(df["end"] > start_ts) & (df["end"] <= end_ts + 60)]
+    return df.set_index("end").sort_index()[["open", "high", "low", "close"]].astype(float)
+
+
+def price_candles(asset, start_ts, end_ts, progress=None):
+    """1-minute candles from Coinbase, falling back to Bitstamp."""
+    a = ASSETS[asset]
+    try:
+        c = coinbase_candles(a["product"], start_ts, end_ts, progress)
+        if len(c) < 10:
+            raise RuntimeError("too few candles")
+        note("Coinbase candles", True)
+        return c
+    except Exception as e:  # noqa: BLE001
+        note("Coinbase candles", False, e)
+    c = _bitstamp_candles(a["bitstamp"], start_ts, end_ts, progress)
+    note("Bitstamp candles", True)
+    return c
+
+
+def spot_price(asset):
+    """Latest price: Coinbase, then Kraken, then Bitstamp."""
+    a = ASSETS[asset]
+    try:
+        p = fnum(get_json(f"{COINBASE}/products/{a['product']}/ticker", tries=1, timeout=4)["price"])
+        note("Coinbase price", True)
+        return p, "Coinbase"
+    except Exception as e:  # noqa: BLE001
+        note("Coinbase price", False, e)
+    try:
+        j = get_json(f"{KRAKEN}/Ticker", {"pair": a["kraken"]}, tries=1, timeout=4)
+        p = fnum(next(iter(j["result"].values()))["c"][0])
+        note("Kraken price", True)
+        return p, "Kraken"
+    except Exception as e:  # noqa: BLE001
+        note("Kraken price", False, e)
+    p = fnum(get_json(f"{BITSTAMP}/ticker/{a['bitstamp']}/", tries=1, timeout=4)["last"])
+    note("Bitstamp price", True)
+    return p, "Bitstamp"
+
+
 def coinbase_candles(product, start_ts, end_ts, progress=None):
     """1-minute candles indexed by candle END time (unix seconds). Columns: open high low close."""
     frames, step, t = [], 300 * 60, int(start_ts)
@@ -157,7 +226,7 @@ def coinbase_candles(product, start_ts, end_ts, progress=None):
             "granularity": 60,
             "start": datetime.fromtimestamp(t, timezone.utc).isoformat(),
             "end": datetime.fromtimestamp(e, timezone.utc).isoformat(),
-        })
+        }, tries=2, timeout=6)
         if data:
             frames.append(pd.DataFrame(data, columns=["time", "low", "high", "open", "close", "volume"]))
         t = e
@@ -437,7 +506,12 @@ def load_model(asset):
 # Live helpers
 # ----------------------------------------------------------------------------------------------
 def current_market(series):
-    j = get_json(f"{KALSHI}/markets", {"series_ticker": series, "status": "open", "limit": 20}, tries=2)
+    try:
+        j = get_json(f"{KALSHI}/markets", {"series_ticker": series, "status": "open", "limit": 20}, tries=2, timeout=6)
+        note("Kalshi", True)
+    except Exception as e:  # noqa: BLE001
+        note("Kalshi", False, e)
+        raise
     now = time.time()
     for m in j.get("markets", []):
         o, c = to_ts(m["open_time"]), to_ts(m["close_time"])
@@ -446,9 +520,6 @@ def current_market(series):
                     "yes_bid": fnum(m.get("yes_bid_dollars")), "yes_ask": fnum(m.get("yes_ask_dollars"))}
     return None
 
-
-def coinbase_price(product):
-    return fnum(get_json(f"{COINBASE}/products/{product}/ticker", tries=2)["price"])
 
 
 def recent_settled(series, n=12):
@@ -496,6 +567,14 @@ def app():
     st.sidebar.caption("Paper trading only. V7 never places orders.")
 
     model = load_model(asset)
+
+    def show_status():
+        with st.expander("Connection status"):
+            if not STATUS:
+                st.write("No requests yet.")
+            for k, (ok, msg, t) in sorted(STATUS.items()):
+                st.write(f"{'✅' if ok else '❌'} **{k}** ({t} UTC) {msg}")
+
     tab_live, tab_bt, tab_perf = st.tabs(["Live", "Backtest (train here first)", "Live track record"])
 
     # ---------------- Live ----------------
@@ -522,9 +601,10 @@ def app():
             now = time.time()
             try:
                 mk = current_market(series)
-                price = coinbase_price(product)
+                price, src = spot_price(asset)
             except Exception as e:  # noqa: BLE001
                 st.error(f"Data unavailable: {e}")
+                show_status()
                 return
             buf.append((now, price))
             del buf[:-1200]
@@ -532,7 +612,7 @@ def app():
             # refresh volatility, momentum and basis every 30 s
             if now - aux.get("t", 0) > 30:
                 try:
-                    c = coinbase_candles(product, now - 6 * 3600, now)
+                    c = price_candles(asset, now - 6 * 3600, now)
                     aux["sigma"] = float(vol_series(c).iloc[-1])
                     aux["c"] = c
                     rs = recent_settled(series, 12)
@@ -555,6 +635,7 @@ def app():
             sigma = aux.get("sigma")
             if not sigma:
                 st.info("Loading volatility…")
+                show_status()
                 return
             offset = aux.get("offset", 0.0)
             S = price + offset
@@ -575,7 +656,7 @@ def app():
 
             # header
             a, b, cc, d = st.columns(4)
-            a.metric(f"{asset} (Coinbase)", f"${price:,.2f}", f"index-adjusted {offset:+.2f}")
+            a.metric(f"{asset} ({src})", f"${price:,.2f}", f"index-adjusted {offset:+.2f}")
             b.metric("Kalshi target", f"${K:,.2f}", f"{S - K:+.2f} vs target")
             cc.metric("Time left", f"{int(tau // 60)}:{int(tau % 60):02d}")
             d.metric("Volatility (1-min)", f"{sigma:.4%}")
@@ -645,7 +726,8 @@ def app():
                                   yaxis=dict(range=[lo - pad, hi + pad]), title="This contract (since dashboard opened)")
                 st.plotly_chart(fig, use_container_width=True)
             st.caption(f"{mk['ticker']} · updated {datetime.now(timezone.utc):%H:%M:%S} UTC · "
-                       "Coinbase is adjusted toward Kalshi's index using recent settlements.")
+                       "Exchange price is adjusted toward Kalshi's index using recent settlements.")
+            show_status()
 
         live()
 
@@ -669,7 +751,7 @@ def app():
                     kc = kalshi_candles(series, mk, progress=lambda f: bar.progress(min(f, 1.0)))
                     st.write("Getting Coinbase minute data…")
                     bar2 = st.progress(0.0)
-                    candles = coinbase_candles(product, mk["open"].min() - 8 * 3600, mk["close"].max(),
+                    candles = price_candles(asset, mk["open"].min() - 8 * 3600, mk["close"].max(),
                                                progress=lambda f: bar2.progress(min(f, 1.0)))
                     st.write("Building features and training…")
                     df = build_dataset(mk, candles, kc)
