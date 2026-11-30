@@ -1,0 +1,772 @@
+"""
+Kalshi 15-Minute Predictor V7
+=============================
+
+What is new compared with V1-V6
+- Trains and tests on REAL Kalshi results (the official 60-second BRTI average and YES/NO outcome
+  for every past contract) instead of Coinbase stand-ins.
+- Asks the question that matters for trading: does the model beat KALSHI'S OWN PRICE,
+  after fees? It does not ask whether it beats a coin flip.
+- Settlement-aware math: models the 60-second average used at settlement, including inside the
+  final minute.
+- Corrects the gap between Coinbase and Kalshi's index (BRTI) using recent settlements.
+- Blended model: learns from history how much to weight the statistical model, the Kalshi price
+  and momentum, so the result is independent but still uses Kalshi.
+- Logs every snapshot and fills in the real result automatically, so live accuracy is tracked
+  honestly.
+- Paper trading with Kalshi's real taker fee formula. It never places real orders.
+
+Run:  streamlit run kalshi_v7.py
+"""
+
+import json
+import math
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import requests
+from scipy.stats import norm
+
+KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
+COINBASE = "https://api.exchange.coinbase.com"
+ASSETS = {
+    "BTC": {"series": "KXBTC15M", "product": "BTC-USD"},
+    "ETH": {"series": "KXETH15M", "product": "ETH-USD"},
+}
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(HERE, "v7_data.db")
+WINDOW = 900          # seconds per contract
+AVG = 60              # settlement averaging window, seconds
+TAKER_RATE = 0.07     # Kalshi general taker fee: ceil(0.07 * C * P * (1-P)) to the cent
+VOL_HALFLIFE = 30     # minutes, EWMA volatility
+BASIS_HALFLIFE = 4    # contracts, EWMA of BRTI-minus-Coinbase gap
+
+_session = requests.Session()
+_session.headers["User-Agent"] = "kalshi-v7-research"
+
+
+# ----------------------------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------------------------
+def get_json(url, params=None, tries=5):
+    last = None
+    for i in range(tries):
+        try:
+            r = _session.get(url, params=params, timeout=12)
+            if r.status_code == 429:
+                time.sleep(1.5 * (i + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
+        except requests.RequestException as e:
+            last = e
+            time.sleep(1.0 * (i + 1))
+    raise RuntimeError(f"Request failed: {url} ({last})")
+
+
+def fnum(x, default=np.nan):
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def to_ts(s):
+    return int(pd.Timestamp(s).tz_convert("UTC").timestamp()) if pd.Timestamp(s).tzinfo \
+        else int(pd.Timestamp(s, tz="UTC").timestamp())
+
+
+def logit(p):
+    p = np.clip(np.asarray(p, dtype=float), 1e-4, 1 - 1e-4)
+    return np.log(p / (1 - p))
+
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-np.asarray(x, dtype=float)))
+
+
+def fee_per_contract(price, contracts=10):
+    """Kalshi taker fee per contract for an order of `contracts` at `price` dollars."""
+    if not (0 < price < 1):
+        return 0.0
+    total = math.ceil(TAKER_RATE * contracts * price * (1 - price) * 100 - 1e-9) / 100
+    return total / contracts
+
+
+# ----------------------------------------------------------------------------------------------
+# Core probability model
+# ----------------------------------------------------------------------------------------------
+def settle_prob(S, K, tau, sigma_min, k=1.0, obs_avg=None):
+    """
+    Probability that the 60-second settlement average is >= K (a tie resolves YES).
+    S         : current price on the index scale (Coinbase + basis correction)
+    tau       : seconds until close
+    sigma_min : per-minute log-return volatility
+    k         : volatility multiplier, fitted in the backtest
+    obs_avg   : average of prices already observed inside the final minute (live only)
+    """
+    s = k * sigma_min / math.sqrt(60.0)               # per-second log vol
+    if tau > AVG:
+        mean = S
+        var = s * s * ((tau - AVG) + AVG / 3.0)
+    else:
+        m = max(float(tau), 0.0)
+        base = obs_avg if obs_avg is not None else S
+        mean = (AVG - m) / AVG * base + m / AVG * S
+        var = s * s * m ** 3 / (3.0 * AVG * AVG)
+    sd = S * math.sqrt(max(var, 0.0))
+    if sd < 1e-9:
+        return 1.0 if mean >= K else 0.0
+    return float(norm.sf((K - mean) / sd))
+
+
+def settle_prob_vec(S, K, tau, sigma_min, k=1.0):
+    """Vectorised version for tau > 60 s (used in the backtest)."""
+    s = k * np.asarray(sigma_min) / math.sqrt(60.0)
+    var = s * s * ((np.asarray(tau) - AVG) + AVG / 3.0)
+    sd = np.asarray(S) * np.sqrt(np.maximum(var, 1e-18))
+    return norm.sf((np.asarray(K) - np.asarray(S)) / sd)
+
+
+def blend_prob(model, p_stat, p_mkt, zmom):
+    """Blend learned in the backtest. Falls back to the statistical model if there is none."""
+    if not model or p_mkt is None or not np.isfinite(p_mkt):
+        return None
+    c = model["coef"]
+    x = c[0] * logit(p_stat) + c[1] * logit(p_mkt) + c[2] * zmom + model["intercept"]
+    return float(sigmoid(x))
+
+
+# ----------------------------------------------------------------------------------------------
+# Data: Coinbase and Kalshi
+# ----------------------------------------------------------------------------------------------
+def coinbase_candles(product, start_ts, end_ts, progress=None):
+    """1-minute candles indexed by candle END time (unix seconds). Columns: open high low close."""
+    frames, step, t = [], 300 * 60, int(start_ts)
+    n_chunks = max(1, math.ceil((end_ts - start_ts) / step))
+    i = 0
+    while t < end_ts:
+        e = min(t + step, int(end_ts))
+        data = get_json(f"{COINBASE}/products/{product}/candles", {
+            "granularity": 60,
+            "start": datetime.fromtimestamp(t, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(e, timezone.utc).isoformat(),
+        })
+        if data:
+            frames.append(pd.DataFrame(data, columns=["time", "low", "high", "open", "close", "volume"]))
+        t = e
+        i += 1
+        if progress:
+            progress(i / n_chunks)
+        time.sleep(0.12)
+    if not frames:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+    df = pd.concat(frames).drop_duplicates("time").sort_values("time")
+    df["end"] = df["time"].astype(int) + 60
+    return df.set_index("end")[["open", "high", "low", "close"]].astype(float)
+
+
+def kalshi_settled(series, days):
+    """All settled contracts that closed in the last `days` days."""
+    min_close = int(time.time() - days * 86400)
+    out, cursor = [], None
+    for _ in range(200):
+        params = {"series_ticker": series, "status": "settled", "limit": 1000, "min_close_ts": min_close}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            j = get_json(f"{KALSHI}/markets", params)
+        except RuntimeError:
+            params.pop("min_close_ts", None)       # fallback if the filter is rejected
+            j = get_json(f"{KALSHI}/markets", params)
+        mk = j.get("markets", [])
+        out += mk
+        cursor = j.get("cursor")
+        if not cursor or not mk:
+            break
+        if mk and to_ts(mk[-1]["close_time"]) < min_close:
+            break
+    rows = []
+    for m in out:
+        res = (m.get("result") or "").lower()
+        strike = fnum(m.get("floor_strike"))
+        if res not in ("yes", "no") or not np.isfinite(strike):
+            continue
+        close = to_ts(m["close_time"])
+        if close < min_close:
+            continue
+        rows.append({
+            "ticker": m["ticker"], "open": to_ts(m["open_time"]), "close": close,
+            "strike": strike, "exp_value": fnum(m.get("expiration_value")),
+            "y": 1 if res == "yes" else 0,
+        })
+    return pd.DataFrame(rows).drop_duplicates("ticker").sort_values("close").reset_index(drop=True)
+
+
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS kcandles (ticker TEXT, end_ts INTEGER, bid REAL, ask REAL,
+            PRIMARY KEY (ticker, end_ts));
+        CREATE TABLE IF NOT EXISTS kfetched (ticker TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS snapshots (ts INTEGER, asset TEXT, ticker TEXT, tau REAL,
+            price REAL, strike REAL, sigma REAL, p_stat REAL, p_mkt REAL, p_blend REAL,
+            yes_bid REAL, yes_ask REAL);
+        CREATE TABLE IF NOT EXISTS openings (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER,
+            p_stat REAL, p_mkt REAL, p_blend REAL);
+        CREATE TABLE IF NOT EXISTS paper (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER,
+            side TEXT, price REAL, fee REAL, prob REAL, edge REAL);
+        CREATE TABLE IF NOT EXISTS results (ticker TEXT PRIMARY KEY, y INTEGER);
+    """)
+    return con
+
+
+def _fetch_one_candles(row):
+    j = get_json(f"{KALSHI}/series/{row['series']}/markets/{row['ticker']}/candlesticks", {
+        "start_ts": row["open"] - 60, "end_ts": row["close"], "period_interval": 1})
+    recs = []
+    for c in j.get("candlesticks", []):
+        bid = fnum((c.get("yes_bid") or {}).get("close_dollars"))
+        ask = fnum((c.get("yes_ask") or {}).get("close_dollars"))
+        recs.append((row["ticker"], int(c["end_period_ts"]), bid, ask))
+    return row["ticker"], recs
+
+
+def kalshi_candles(series, markets, progress=None):
+    """Minute-by-minute Kalshi YES bid/ask for every contract (cached in v7_data.db)."""
+    con = db()
+    done = {r[0] for r in con.execute("SELECT ticker FROM kfetched")}
+    todo = [{"series": series, **r} for r in markets[["ticker", "open", "close"]].to_dict("records")
+            if r["ticker"] not in done]
+    n = len(todo)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for i, (tk, recs) in enumerate(ex.map(_fetch_one_candles, todo)):
+            con.executemany("INSERT OR REPLACE INTO kcandles VALUES (?,?,?,?)", recs)
+            con.execute("INSERT OR REPLACE INTO kfetched VALUES (?)", (tk,))
+            if i % 25 == 0:
+                con.commit()
+                if progress:
+                    progress((i + 1) / max(n, 1))
+    con.commit()
+    tickers = tuple(markets["ticker"])
+    q = "SELECT ticker, end_ts, bid, ask FROM kcandles WHERE ticker IN (%s)" % ",".join("?" * len(tickers))
+    df = pd.read_sql_query(q, con, params=tickers)
+    con.close()
+    return df
+
+
+# ----------------------------------------------------------------------------------------------
+# Feature building (shared by backtest and live)
+# ----------------------------------------------------------------------------------------------
+def vol_series(candles):
+    r = np.log(candles["close"]).diff()
+    return r.ewm(halflife=VOL_HALFLIFE, min_periods=20).std().clip(lower=1e-5)
+
+
+def basis_offsets(markets, candles):
+    """Gap between Kalshi's settlement average and Coinbase over the same final minute."""
+    ohlc4 = candles[["open", "high", "low", "close"]].mean(axis=1)
+    proxy = markets["close"].map(ohlc4)
+    off = (markets["exp_value"] - proxy).where(markets["exp_value"].notna())
+    return off
+
+
+def build_dataset(markets, candles, kc):
+    """One row per contract per minute (minutes 1..14). Uses only information available then."""
+    markets = markets.copy().sort_values("close").reset_index(drop=True)
+    markets["offset"] = basis_offsets(markets, candles)
+    # offset known when this window opens = EWMA of previous windows' offsets
+    markets["offset_prev"] = markets["offset"].ewm(halflife=BASIS_HALFLIFE).mean().shift(1).fillna(0.0)
+    vol = vol_series(candles)
+    close = candles["close"]
+    kc = kc.copy()
+    kc["mid"] = (kc["bid"] + kc["ask"]) / 2
+    kc_idx = kc.set_index(["ticker", "end_ts"])
+
+    rows = []
+    for w, mk in markets.iterrows():
+        for m in range(1, 15):
+            d = mk["open"] + 60 * m
+            tau = mk["close"] - d
+            if d not in close.index or (d - 300) not in close.index:
+                continue
+            S = close[d] + mk["offset_prev"]
+            sig = vol.get(d, np.nan)
+            if not np.isfinite(sig):
+                continue
+            mom5 = math.log(close[d] / close[d - 300])
+            zmom = mom5 / (sig * math.sqrt(5))
+            bid = ask = np.nan
+            if (mk["ticker"], d) in kc_idx.index:
+                rec = kc_idx.loc[(mk["ticker"], d)]
+                bid, ask = fnum(rec["bid"]), fnum(rec["ask"])
+            rows.append({"w": w, "ticker": mk["ticker"], "minute": m, "tau": tau, "S": S,
+                         "K": mk["strike"], "sigma": sig, "zmom": zmom, "bid": bid, "ask": ask,
+                         "y": mk["y"]})
+    df = pd.DataFrame(rows)
+    ok = (df["bid"] > 0) & (df["ask"] < 1) & (df["ask"] > df["bid"]) & ((df["ask"] - df["bid"]) <= 0.10)
+    df["mid"] = np.where(ok, (df["bid"] + df["ask"]) / 2, np.nan)
+    return df
+
+
+# ----------------------------------------------------------------------------------------------
+# Backtest
+# ----------------------------------------------------------------------------------------------
+def brier(p, y):
+    return float(np.mean((np.asarray(p) - np.asarray(y)) ** 2))
+
+
+def logloss(p, y):
+    p = np.clip(np.asarray(p), 1e-4, 1 - 1e-4)
+    y = np.asarray(y)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+
+def simulate_trades(df, p_col, threshold, contracts=10):
+    """At most one trade per contract: first minute where edge after fee >= threshold."""
+    trades = []
+    for w, g in df.sort_values(["w", "minute"]).groupby("w"):
+        for _, r in g.iterrows():
+            if not np.isfinite(r["mid"]):
+                continue
+            p = r[p_col]
+            ya, na = r["ask"], 1 - r["bid"]
+            e_yes = p - ya - fee_per_contract(ya, contracts)
+            e_no = (1 - p) - na - fee_per_contract(na, contracts)
+            if max(e_yes, e_no) >= threshold:
+                if e_yes >= e_no:
+                    pnl = r["y"] - ya - fee_per_contract(ya, contracts)
+                    trades.append({"w": w, "minute": r["minute"], "side": "YES", "price": ya, "edge": e_yes, "pnl": pnl})
+                else:
+                    pnl = (1 - r["y"]) - na - fee_per_contract(na, contracts)
+                    trades.append({"w": w, "minute": r["minute"], "side": "NO", "price": na, "edge": e_no, "pnl": pnl})
+                break
+    return pd.DataFrame(trades)
+
+
+def bootstrap_mean_ci(values, groups=None, n=2000, seed=7):
+    v = np.asarray(values, dtype=float)
+    if len(v) < 5:
+        return (np.nan, np.nan)
+    rng = np.random.default_rng(seed)
+    if groups is not None:
+        s = pd.Series(v).groupby(np.asarray(groups)).mean().values
+    else:
+        s = v
+    means = rng.choice(s, size=(n, len(s)), replace=True).mean(axis=1)
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
+    from sklearn.linear_model import LogisticRegression
+
+    windows = np.sort(df["w"].unique())
+    cut = windows[int(len(windows) * train_frac)]
+    train, test = df[df["w"] < cut].copy(), df[df["w"] >= cut].copy()
+
+    # 1) Fit the volatility multiplier for the statistical model (training data only)
+    grid = np.round(np.arange(0.6, 2.01, 0.05), 2)
+    losses = [logloss(settle_prob_vec(train["S"], train["K"], train["tau"], train["sigma"], k), train["y"]) for k in grid]
+    k_best = float(grid[int(np.argmin(losses))])
+    for part in (train, test):
+        part["p_stat"] = settle_prob_vec(part["S"], part["K"], part["tau"], part["sigma"], k_best)
+
+    # 2) Learn the blend of statistical model, Kalshi price and momentum
+    tr = train[train["mid"].notna()]
+    X = np.column_stack([logit(tr["p_stat"]), logit(tr["mid"]), tr["zmom"]])
+    lr = LogisticRegression(C=1.0, max_iter=1000).fit(X, tr["y"])
+    model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0])}
+
+    te = test[test["mid"].notna()].copy()
+    te["p_blend"] = [blend_prob(model, a, b, c) for a, b, c in zip(te["p_stat"], te["mid"], te["zmom"])]
+
+    # 3) Score on unseen later data
+    scores = pd.DataFrame({
+        "Model": ["Kalshi price (mid)", "Statistical model", "V7 blend"],
+        "Brier (lower=better)": [brier(te["mid"], te["y"]), brier(te["p_stat"], te["y"]), brier(te["p_blend"], te["y"])],
+        "Log loss (lower=better)": [logloss(te["mid"], te["y"]), logloss(te["p_stat"], te["y"]), logloss(te["p_blend"], te["y"])],
+        "Accuracy": [np.mean((te["mid"] > .5) == te["y"]), np.mean((te["p_stat"] > .5) == te["y"]), np.mean((te["p_blend"] > .5) == te["y"])],
+    })
+    diff = (te["mid"] - te["y"]) ** 2 - (te["p_blend"] - te["y"]) ** 2   # >0 means blend better
+    d_lo, d_hi = bootstrap_mean_ci(diff, te["w"])
+
+    by_min = te.groupby("minute").apply(lambda g: pd.Series({
+        "Kalshi Brier": brier(g["mid"], g["y"]), "Blend Brier": brier(g["p_blend"], g["y"]),
+        "Stat Brier": brier(g["p_stat"], g["y"]), "rows": len(g)}), include_groups=False)
+
+    trades = simulate_trades(te, "p_blend", threshold, contracts)
+    t_lo, t_hi = bootstrap_mean_ci(trades["pnl"]) if len(trades) else (np.nan, np.nan)
+    thr_table = []
+    for t in (0.01, 0.02, 0.03, 0.05, 0.08):
+        tt = simulate_trades(te, "p_blend", t, contracts)
+        thr_table.append({"Edge threshold": f"{t*100:.0f}¢", "Trades": len(tt),
+                          "Win rate": (tt["pnl"] > 0).mean() if len(tt) else np.nan,
+                          "Avg P&L per contract": tt["pnl"].mean() if len(tt) else np.nan,
+                          "Total P&L per contract": tt["pnl"].sum() if len(tt) else 0.0})
+
+    validated = bool(np.isfinite(d_lo) and d_lo > 0 and len(trades) >= 30 and np.isfinite(t_lo) and t_lo > 0)
+    model.update({
+        "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "train_windows": int((train["w"].nunique())), "test_windows": int(test["w"].nunique()),
+        "brier_gain": float(diff.mean()), "brier_gain_ci": [d_lo, d_hi],
+        "threshold": threshold, "validated": validated,
+    })
+    return {"model": model, "scores": scores, "by_minute": by_min, "trades": trades,
+            "trade_ci": (t_lo, t_hi), "thr_table": pd.DataFrame(thr_table), "k_losses": (grid, losses)}
+
+
+def model_path(asset):
+    return os.path.join(HERE, f"v7_model_{asset}.json")
+
+
+def load_model(asset):
+    try:
+        with open(model_path(asset)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# ----------------------------------------------------------------------------------------------
+# Live helpers
+# ----------------------------------------------------------------------------------------------
+def current_market(series):
+    j = get_json(f"{KALSHI}/markets", {"series_ticker": series, "status": "open", "limit": 20}, tries=2)
+    now = time.time()
+    for m in j.get("markets", []):
+        o, c = to_ts(m["open_time"]), to_ts(m["close_time"])
+        if o <= now < c and np.isfinite(fnum(m.get("floor_strike"))):
+            return {"ticker": m["ticker"], "open": o, "close": c, "strike": fnum(m["floor_strike"]),
+                    "yes_bid": fnum(m.get("yes_bid_dollars")), "yes_ask": fnum(m.get("yes_ask_dollars"))}
+    return None
+
+
+def coinbase_price(product):
+    return fnum(get_json(f"{COINBASE}/products/{product}/ticker", tries=2)["price"])
+
+
+def recent_settled(series, n=12):
+    j = get_json(f"{KALSHI}/markets", {"series_ticker": series, "status": "settled", "limit": n})
+    rows = [{"ticker": m["ticker"], "close": to_ts(m["close_time"]), "exp_value": fnum(m.get("expiration_value")),
+             "y": 1 if (m.get("result") or "").lower() == "yes" else 0}
+            for m in j.get("markets", []) if (m.get("result") or "").lower() in ("yes", "no")]
+    return pd.DataFrame(rows).sort_values("close") if rows else pd.DataFrame()
+
+
+def backfill_results(series):
+    con = db()
+    pending = [r[0] for r in con.execute(
+        "SELECT DISTINCT s.ticker FROM snapshots s LEFT JOIN results r ON s.ticker=r.ticker "
+        "WHERE r.ticker IS NULL AND s.ticker LIKE ? LIMIT 40", (series + "%",))]
+    now = time.time()
+    for tk in pending:
+        try:
+            m = get_json(f"{KALSHI}/markets/{tk}").get("market", {})
+        except RuntimeError:
+            continue
+        res = (m.get("result") or "").lower()
+        if res in ("yes", "no"):
+            con.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (tk, 1 if res == "yes" else 0))
+        elif m.get("close_time") and to_ts(m["close_time"]) < now - 3 * 86400:
+            con.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (tk, -1))
+    con.commit()
+    con.close()
+
+
+# ----------------------------------------------------------------------------------------------
+# Streamlit app
+# ----------------------------------------------------------------------------------------------
+def app():
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    st.set_page_config(page_title="Kalshi Predictor V7", layout="wide")
+    st.title("Kalshi 15-Minute Predictor — V7")
+
+    asset = st.sidebar.selectbox("Market", list(ASSETS), index=0)
+    series, product = ASSETS[asset]["series"], ASSETS[asset]["product"]
+    threshold = st.sidebar.slider("Edge needed to signal (¢ per contract, after fees)", 1, 10, 3) / 100
+    contracts = st.sidebar.number_input("Contracts per paper trade (affects fee rounding)", 1, 500, 10)
+    st.sidebar.caption("Paper trading only. V7 never places orders.")
+
+    model = load_model(asset)
+    tab_live, tab_bt, tab_perf = st.tabs(["Live", "Backtest (train here first)", "Live track record"])
+
+    # ---------------- Live ----------------
+    with tab_live:
+        if model is None:
+            st.info("No trained blend yet. Go to the **Backtest** tab and train first. "
+                    "Until then, only the statistical model and the Kalshi price are shown.")
+        elif not model.get("validated"):
+            st.warning("The trained blend did **not** beat Kalshi's price by a statistically clear margin "
+                       "in the backtest. Signals are shown for research only.")
+        else:
+            st.success("The blend beat Kalshi's price in the backtest (95% CI above zero). "
+                       "Keep paper trading to confirm it live.")
+
+        if "buf" not in st.session_state:
+            st.session_state.buf = {}
+        if "aux" not in st.session_state:
+            st.session_state.aux = {}
+
+        @st.fragment(run_every=2)
+        def live():
+            aux = st.session_state.aux.setdefault(asset, {})
+            buf = st.session_state.buf.setdefault(asset, [])
+            now = time.time()
+            try:
+                mk = current_market(series)
+                price = coinbase_price(product)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Data unavailable: {e}")
+                return
+            buf.append((now, price))
+            del buf[:-1200]
+
+            # refresh volatility, momentum and basis every 30 s
+            if now - aux.get("t", 0) > 30:
+                try:
+                    c = coinbase_candles(product, now - 6 * 3600, now)
+                    aux["sigma"] = float(vol_series(c).iloc[-1])
+                    aux["c"] = c
+                    rs = recent_settled(series, 12)
+                    if len(rs):
+                        off = basis_offsets(rs, c).dropna()
+                        aux["offset"] = float(off.ewm(halflife=BASIS_HALFLIFE).mean().iloc[-1]) if len(off) else 0.0
+                    aux["t"] = now
+                except Exception as e:  # noqa: BLE001
+                    st.caption(f"Background refresh failed: {e}")
+            if now - aux.get("bf", 0) > 60:
+                try:
+                    backfill_results(series)
+                except Exception:  # noqa: BLE001
+                    pass
+                aux["bf"] = now
+
+            if mk is None:
+                st.info("No open contract right now (Kalshi maintenance is 3–5 AM ET). Waiting…")
+                return
+            sigma = aux.get("sigma")
+            if not sigma:
+                st.info("Loading volatility…")
+                return
+            offset = aux.get("offset", 0.0)
+            S = price + offset
+            K, tau = mk["strike"], mk["close"] - now
+            obs = [p + offset for t, p in buf if t >= mk["close"] - AVG]
+            obs_avg = float(np.mean(obs)) if tau <= AVG and obs else None
+            k = model["k"] if model else 1.0
+            p_stat = settle_prob(S, K, tau, sigma, k, obs_avg)
+
+            c = aux.get("c")
+            zmom = 0.0
+            if c is not None and len(c) > 6:
+                zmom = math.log(price / c["close"].iloc[-6]) / (sigma * math.sqrt(5))
+            bid, ask = mk["yes_bid"], mk["yes_ask"]
+            p_mkt = (bid + ask) / 2 if (0 < bid < ask < 1 and ask - bid <= 0.10) else None
+            p_blend = blend_prob(model, p_stat, p_mkt, zmom) if tau > AVG else None
+            p_final = p_blend if p_blend is not None else p_stat
+
+            # header
+            a, b, cc, d = st.columns(4)
+            a.metric(f"{asset} (Coinbase)", f"${price:,.2f}", f"index-adjusted {offset:+.2f}")
+            b.metric("Kalshi target", f"${K:,.2f}", f"{S - K:+.2f} vs target")
+            cc.metric("Time left", f"{int(tau // 60)}:{int(tau % 60):02d}")
+            d.metric("Volatility (1-min)", f"{sigma:.4%}")
+
+            st.divider()
+            x, y_, z = st.columns(3)
+            x.metric("Statistical model — UP", f"{p_stat:.1%}")
+            y_.metric("Kalshi price — UP", f"{p_mkt:.1%}" if p_mkt is not None else "n/a")
+            z.metric("V7 final forecast — UP", f"{p_final:.1%}",
+                     None if p_blend is not None else "blend unavailable, using stat")
+            st.progress(min(max(p_final, 0.0), 1.0))
+
+            # edge after fees
+            sig_txt = "No edge after fees — no trade."
+            side = None
+            if p_mkt is not None:
+                ya, na = ask, 1 - bid
+                e_yes = p_final - ya - fee_per_contract(ya, contracts)
+                e_no = (1 - p_final) - na - fee_per_contract(na, contracts)
+                e1, e2 = st.columns(2)
+                e1.metric(f"Buy YES at {ya*100:.1f}¢ → edge", f"{e_yes*100:+.1f}¢")
+                e2.metric(f"Buy NO at {na*100:.1f}¢ → edge", f"{e_no*100:+.1f}¢")
+                best = max(e_yes, e_no)
+                if best >= threshold and tau > AVG:
+                    side = "YES" if e_yes >= e_no else "NO"
+                    sig_txt = f"PAPER SIGNAL: buy {side} (edge {best*100:.1f}¢ after fees)"
+            (st.success if side else st.info)(sig_txt)
+
+            # logging
+            con = db()
+            last = aux.get("last_log", 0)
+            if now - last >= 5:
+                con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
+                aux["last_log"] = now
+            elapsed = now - mk["open"]
+            if 60 <= elapsed <= 120:
+                con.execute("INSERT OR IGNORE INTO openings VALUES (?,?,?,?,?,?)",
+                            (mk["ticker"], asset, int(now), p_stat, p_mkt, p_blend))
+            if side:
+                pr = ask if side == "YES" else 1 - bid
+                prob = p_final if side == "YES" else 1 - p_final
+                con.execute("INSERT OR IGNORE INTO paper VALUES (?,?,?,?,?,?,?,?)",
+                            (mk["ticker"], asset, int(now), side, pr, fee_per_contract(pr, contracts), prob,
+                             prob - pr - fee_per_contract(pr, contracts)))
+            con.commit()
+            op = con.execute("SELECT p_stat, p_mkt, p_blend FROM openings WHERE ticker=?", (mk["ticker"],)).fetchone()
+            con.close()
+            if op:
+                txt = f"Locked opening forecast (minute 1): stat {op[0]:.1%}"
+                if op[1] is not None:
+                    txt += f" · Kalshi {op[1]:.1%}"
+                if op[2] is not None:
+                    txt += f" · V7 blend {op[2]:.1%}"
+                st.caption(txt)
+
+            # chart of this contract
+            pts = [(datetime.fromtimestamp(t, timezone.utc), p + offset) for t, p in buf if t >= mk["open"]]
+            if pts:
+                xs, ys = zip(*pts)
+                fig = go.Figure(go.Scatter(x=xs, y=ys, mode="lines", name="Index-adjusted price",
+                                           line=dict(color="orange", width=2)))
+                fig.add_hline(y=K, line_dash="dash", line_color="red", annotation_text="Target")
+                lo, hi = min(min(ys), K), max(max(ys), K)
+                pad = max((hi - lo) * 0.25, K * 0.0002)
+                fig.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10),
+                                  yaxis=dict(range=[lo - pad, hi + pad]), title="This contract (since dashboard opened)")
+                st.plotly_chart(fig, use_container_width=True)
+            st.caption(f"{mk['ticker']} · updated {datetime.now(timezone.utc):%H:%M:%S} UTC · "
+                       "Coinbase is adjusted toward Kalshi's index using recent settlements.")
+
+        live()
+
+    # ---------------- Backtest ----------------
+    with tab_bt:
+        st.subheader("Train and test on real Kalshi results")
+        st.write("Downloads every settled contract (official result + minute-by-minute Kalshi prices) and "
+                 "Coinbase minute data, trains on the older 70%, and scores on the newest 30%. The question it "
+                 "answers: **does V7 beat Kalshi's own price, and would trading on it have made money after fees?**")
+        days = st.slider("Days of history", 2, 30, 7)
+        st.caption("About 96 contracts per day. 7 days takes ~2–4 minutes the first time; downloads are cached.")
+        if st.button("Download history, train and test"):
+            try:
+                with st.status("Working…", expanded=True) as status:
+                    st.write("Getting settled Kalshi contracts…")
+                    mk = kalshi_settled(series, days)
+                    if len(mk) < 100:
+                        raise RuntimeError(f"only {len(mk)} settled contracts found; need at least 100")
+                    st.write(f"{len(mk):,} contracts. Getting Kalshi minute prices…")
+                    bar = st.progress(0.0)
+                    kc = kalshi_candles(series, mk, progress=lambda f: bar.progress(min(f, 1.0)))
+                    st.write("Getting Coinbase minute data…")
+                    bar2 = st.progress(0.0)
+                    candles = coinbase_candles(product, mk["open"].min() - 8 * 3600, mk["close"].max(),
+                                               progress=lambda f: bar2.progress(min(f, 1.0)))
+                    st.write("Building features and training…")
+                    df = build_dataset(mk, candles, kc)
+                    res = run_backtest(df, threshold=threshold, contracts=contracts)
+                    with open(model_path(asset), "w") as f:
+                        json.dump(res["model"], f, indent=2)
+                    st.session_state["bt"] = res
+                    status.update(label="Done", state="complete")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Backtest failed: {e}")
+
+        res = st.session_state.get("bt")
+        if res:
+            m = res["model"]
+            st.markdown(f"**Trained on {m['train_windows']:,} contracts, tested on {m['test_windows']:,} newer contracts.**")
+            st.dataframe(res["scores"].style.format({"Brier (lower=better)": "{:.4f}",
+                         "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}"}), hide_index=True)
+            lo, hi = m["brier_gain_ci"]
+            if m["validated"]:
+                st.success("Verdict: the V7 blend beat Kalshi's price, and paper trades were profitable after fees "
+                           "(both 95% confidence intervals above zero).")
+            else:
+                st.warning("Verdict: **no proven edge over Kalshi's price.** Brier gain vs Kalshi = "
+                           f"{m['brier_gain']:+.5f} (95% CI {lo:+.5f} to {hi:+.5f}). If the interval includes 0, "
+                           "the difference could be luck. Don't trade real money on it.")
+            st.markdown("**Paper trading on the test period** (one trade max per contract, buys at the ask, taker fees)")
+            st.dataframe(res["thr_table"].style.format({"Win rate": "{:.1%}", "Avg P&L per contract": "{:+.3f}",
+                         "Total P&L per contract": "{:+.2f}"}, na_rep="–"), hide_index=True)
+            tr = res["trades"]
+            if len(tr):
+                tlo, thi = res["trade_ci"]
+                st.caption(f"At your {threshold*100:.0f}¢ threshold: {len(tr)} trades, average P&L "
+                           f"{tr['pnl'].mean()*100:+.2f}¢ per contract (95% CI {tlo*100:+.2f}¢ to {thi*100:+.2f}¢).")
+                st.line_chart(tr["pnl"].cumsum().reset_index(drop=True), y_label="Cumulative P&L per contract ($)")
+            st.markdown("**Accuracy by minute into the contract** (Brier, lower is better)")
+            st.dataframe(res["by_minute"].style.format("{:.4f}", subset=["Kalshi Brier", "Blend Brier", "Stat Brier"]))
+            st.caption(f"Fitted volatility multiplier k = {m['k']:.2f}. Blend weights (stat, Kalshi, momentum) = "
+                       f"{', '.join(f'{c:.2f}' for c in m['coef'])}. Fills at the minute-close ask are optimistic: "
+                       "real fills, size, and latency will be worse.")
+        elif model:
+            st.info(f"Saved model from {model['trained_at']} — validated: {model['validated']}. "
+                    "Run again to see full results.")
+
+    # ---------------- Live track record ----------------
+    with tab_perf:
+        st.subheader("How V7 is doing on contracts it watched live")
+        con = db()
+        snaps = pd.read_sql_query(
+            "SELECT s.*, r.y FROM snapshots s JOIN results r ON s.ticker=r.ticker WHERE r.y>=0 AND s.asset=?",
+            con, params=(asset,))
+        opens = pd.read_sql_query(
+            "SELECT o.*, r.y FROM openings o JOIN results r ON o.ticker=r.ticker WHERE r.y>=0 AND o.asset=?",
+            con, params=(asset,))
+        paper = pd.read_sql_query(
+            "SELECT p.*, r.y FROM paper p LEFT JOIN results r ON p.ticker=r.ticker WHERE p.asset=?",
+            con, params=(asset,))
+        con.close()
+        if snaps.empty:
+            st.info("No settled contracts logged yet. Leave the Live tab running; results fill in automatically "
+                    "a few minutes after each contract closes.")
+        else:
+            st.write(f"{snaps['ticker'].nunique()} settled contracts, {len(snaps):,} snapshots.")
+            rows = []
+            for name, col in (("Kalshi price", "p_mkt"), ("Statistical model", "p_stat"), ("V7 blend", "p_blend")):
+                g = snaps[snaps[col].notna() & snaps["p_mkt"].notna()]
+                if len(g):
+                    rows.append({"Model": name, "Brier": brier(g[col], g["y"]),
+                                 "Accuracy": np.mean((g[col] > .5) == g["y"]), "Snapshots": len(g)})
+            st.dataframe(pd.DataFrame(rows).style.format({"Brier": "{:.4f}", "Accuracy": "{:.1%}"}), hide_index=True)
+        if not opens.empty:
+            st.markdown("**Locked opening forecasts (minute 1)**")
+            o = {"Contracts": len(opens), "Stat accuracy": np.mean((opens["p_stat"] > .5) == opens["y"])}
+            ob = opens[opens["p_blend"].notna()]
+            if len(ob):
+                o["Blend accuracy"] = np.mean((ob["p_blend"] > .5) == ob["y"])
+            st.write(o)
+        if not paper.empty:
+            settled = paper[paper["y"].notna() & (paper["y"] >= 0)].copy()
+            st.markdown("**Paper trades**")
+            if len(settled):
+                won = np.where(settled["side"] == "YES", settled["y"], 1 - settled["y"])
+                settled["pnl"] = won - settled["price"] - settled["fee"]
+                st.write(f"{len(settled)} settled · win rate {np.mean(won):.1%} · "
+                         f"total P&L {settled['pnl'].sum():+.2f} per contract "
+                         f"(× {contracts} contracts = ${settled['pnl'].sum()*contracts:+.2f})")
+                st.line_chart(settled["pnl"].cumsum().reset_index(drop=True))
+            st.dataframe(paper.tail(30), hide_index=True)
+            st.download_button("Download paper trades (CSV)", paper.to_csv(index=False), "v7_paper_trades.csv")
+
+
+if __name__ == "__main__":
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        in_streamlit = get_script_run_ctx() is not None
+    except Exception:  # noqa: BLE001
+        in_streamlit = False
+    if in_streamlit:
+        app()
+    else:
+        print("Start it with:  streamlit run kalshi_v7.py")
