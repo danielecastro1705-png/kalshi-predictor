@@ -51,6 +51,11 @@ AVG = 60              # settlement averaging window, seconds
 TAKER_RATE = 0.07     # Kalshi general taker fee: ceil(0.07 * C * P * (1-P)) to the cent
 VOL_HALFLIFE = 30     # minutes, EWMA volatility
 BASIS_HALFLIFE = 4    # contracts, EWMA of BRTI-minus-Coinbase gap
+TRAIN_DAYS = 14       # history used by automatic training
+KIND_NAMES = {"blend": "Blend (stat model + Kalshi price + momentum)",
+              "logit_all": "All features (logistic regression)",
+              "gbm": "All features (gradient boosting)"}
+RETRAIN_HOURS = 24    # retrain automatically once the model is this old
 
 # Force IPv4: some cloud hosts have no IPv6 route, which makes every request wait out its timeout.
 try:
@@ -192,7 +197,7 @@ def _bitstamp_candles(pair, start_ts, end_ts, progress=None):
     df = pd.concat(frames).drop_duplicates("timestamp")
     df["end"] = df["timestamp"].astype(int) + 60
     df = df[(df["end"] > start_ts) & (df["end"] <= end_ts + 60)]
-    return df.set_index("end").sort_index()[["open", "high", "low", "close"]].astype(float)
+    return df.set_index("end").sort_index()[["open", "high", "low", "close", "volume"]].astype(float)
 
 
 def price_candles(asset, start_ts, end_ts, progress=None):
@@ -256,7 +261,7 @@ def coinbase_candles(product, start_ts, end_ts, progress=None):
         return pd.DataFrame(columns=["open", "high", "low", "close"])
     df = pd.concat(frames).drop_duplicates("time").sort_values("time")
     df["end"] = df["time"].astype(int) + 60
-    return df.set_index("end")[["open", "high", "low", "close"]].astype(float)
+    return df.set_index("end")[["open", "high", "low", "close", "volume"]].astype(float)
 
 
 def kalshi_settled(series, days):
@@ -366,17 +371,58 @@ def basis_offsets(markets, candles):
     return off
 
 
+FEATURE_NAMES = ["stat model (logit)", "Kalshi price (logit)", "1-min momentum", "5-min momentum",
+                 "15-min momentum", "Kalshi price change 1m", "Kalshi price change 3m", "volume surge",
+                 "volatility regime", "minute of window", "hour (sin)", "hour (cos)"]
+
+
+def candle_feats(candles):
+    """Per-minute market features from 1-minute candles (index = candle end time)."""
+    c = candles["close"]
+    r = np.log(c).diff()
+    sig = r.ewm(halflife=VOL_HALFLIFE, min_periods=20).std().clip(lower=1e-5)
+    rv15 = r.rolling(15, min_periods=8).std()
+    v = candles["volume"] if "volume" in candles else pd.Series(0.0, index=c.index)
+    v5 = v.rolling(5, min_periods=3).sum()
+    vbase = v.rolling(120, min_periods=30).mean() * 5
+    return pd.DataFrame({
+        "sigma": sig,
+        "zmom1": r / sig,
+        "zmom5": np.log(c / c.shift(5)) / (sig * math.sqrt(5)),
+        "zmom15": np.log(c / c.shift(15)) / (sig * math.sqrt(15)),
+        "lvolr": np.log((v5 + 1e-9) / (vbase + 1e-9)).clip(-3, 3),
+        "lvreg": np.log(rv15 / sig).clip(-2, 2),
+    })
+
+
+def feat_matrix(df):
+    f = lambda col, d=0.0: pd.to_numeric(df[col], errors="coerce").fillna(d).to_numpy() if col in df else np.full(len(df), d)
+    hour = f("hour")
+    return np.column_stack([
+        logit(f("p_stat", 0.5)), logit(f("mid", 0.5)), f("zmom1"), f("zmom5"), f("zmom15"),
+        f("dmid1"), f("dmid3"), f("lvolr"), f("lvreg"), f("minute", 7) / 15,
+        np.sin(2 * np.pi * hour / 24), np.cos(2 * np.pi * hour / 24)])
+
+
 def build_dataset(markets, candles, kc):
     """One row per contract per minute (minutes 1..14). Uses only information available then."""
     markets = markets.copy().sort_values("close").reset_index(drop=True)
     markets["offset"] = basis_offsets(markets, candles)
     # offset known when this window opens = EWMA of previous windows' offsets
     markets["offset_prev"] = markets["offset"].ewm(halflife=BASIS_HALFLIFE).mean().shift(1).fillna(0.0)
-    vol = vol_series(candles)
+    cf = candle_feats(candles)
     close = candles["close"]
     kc = kc.copy()
-    kc["mid"] = (kc["bid"] + kc["ask"]) / 2
+    okm = (kc["bid"] > 0) & (kc["ask"] < 1) & (kc["ask"] > kc["bid"]) & ((kc["ask"] - kc["bid"]) <= 0.10)
+    kc["mid"] = np.where(okm, (kc["bid"] + kc["ask"]) / 2, np.nan)
     kc_idx = kc.set_index(["ticker", "end_ts"])
+    mid_of = kc_idx["mid"].to_dict()
+
+    def dlogit(tk, d, back):
+        a, b = mid_of.get((tk, d)), mid_of.get((tk, d - back))
+        if a is None or b is None or not (np.isfinite(a) and np.isfinite(b)):
+            return 0.0
+        return float(logit(a) - logit(b))
 
     rows = []
     for w, mk in markets.iterrows():
@@ -386,18 +432,23 @@ def build_dataset(markets, candles, kc):
             if d not in close.index or (d - 300) not in close.index:
                 continue
             S = close[d] + mk["offset_prev"]
-            sig = vol.get(d, np.nan)
-            if not np.isfinite(sig):
+            if d not in cf.index:
                 continue
-            mom5 = math.log(close[d] / close[d - 300])
-            zmom = mom5 / (sig * math.sqrt(5))
+            fr = cf.loc[d]
+            sig = fr["sigma"]
+            if not np.isfinite(sig) or not np.isfinite(fr["zmom5"]):
+                continue
+            zmom = fr["zmom5"]
             bid = ask = np.nan
             if (mk["ticker"], d) in kc_idx.index:
                 rec = kc_idx.loc[(mk["ticker"], d)]
                 bid, ask = fnum(rec["bid"]), fnum(rec["ask"])
             rows.append({"w": w, "ticker": mk["ticker"], "minute": m, "tau": tau, "S": S,
                          "K": mk["strike"], "sigma": sig, "zmom": zmom, "bid": bid, "ask": ask,
-                         "y": mk["y"]})
+                         "zmom1": fr["zmom1"], "zmom5": fr["zmom5"], "zmom15": fr["zmom15"],
+                         "lvolr": fr["lvolr"], "lvreg": fr["lvreg"],
+                         "dmid1": dlogit(mk["ticker"], d, 60), "dmid3": dlogit(mk["ticker"], d, 180),
+                         "hour": datetime.fromtimestamp(d, timezone.utc).hour, "y": mk["y"]})
     df = pd.DataFrame(rows)
     ok = (df["bid"] > 0) & (df["ask"] < 1) & (df["ask"] > df["bid"]) & ((df["ask"] - df["bid"]) <= 0.10)
     df["mid"] = np.where(ok, (df["bid"] + df["ask"]) / 2, np.nan)
@@ -466,35 +517,73 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
     for part in (train, test):
         part["p_stat"] = settle_prob_vec(part["S"], part["K"], part["tau"], part["sigma"], k_best)
 
-    # 2) Learn the blend of statistical model, Kalshi price and momentum
-    tr = train[train["mid"].notna()]
-    X = np.column_stack([logit(tr["p_stat"]), logit(tr["mid"]), tr["zmom"]])
-    lr = LogisticRegression(C=1.0, max_iter=1000).fit(X, tr["y"])
-    model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0])}
+    # 2) Candidate models. Choose on a validation slice of the TRAINING period only.
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
 
+    tr = train[train["mid"].notna()]
     te = test[test["mid"].notna()].copy()
-    te["p_blend"] = [blend_prob(model, a, b, c) for a, b, c in zip(te["p_stat"], te["mid"], te["zmom"])]
+
+    def fit_blend(d):
+        X = np.column_stack([logit(d["p_stat"]), logit(d["mid"]), d["zmom"]])
+        return LogisticRegression(C=1.0, max_iter=1000).fit(X, d["y"])
+
+    def make(kind):
+        if kind == "logit_all":
+            return make_pipeline(StandardScaler(), LogisticRegression(C=0.3, max_iter=2000))
+        return HistGradientBoostingClassifier(max_iter=250, learning_rate=0.04, max_leaf_nodes=15,
+                                              min_samples_leaf=60, l2_regularization=1.0, random_state=0)
+
+    def pred(kind, fitted, d):
+        if kind == "blend":
+            X = np.column_stack([logit(d["p_stat"]), logit(d["mid"]), d["zmom"]])
+            return fitted.predict_proba(X)[:, 1]
+        return fitted.predict_proba(feat_matrix(d))[:, 1]
+
+    wtr = np.sort(tr["w"].unique())
+    icut = wtr[int(len(wtr) * 0.8)]
+    itr, iva = tr[tr["w"] < icut], tr[tr["w"] >= icut]
+    val = {"kalshi": logloss(iva["mid"], iva["y"])}
+    for kind in ("blend", "logit_all", "gbm"):
+        f = fit_blend(itr) if kind == "blend" else make(kind).fit(feat_matrix(itr), itr["y"])
+        val[kind] = logloss(pred(kind, f, iva), iva["y"])
+    chosen = min(("blend", "logit_all", "gbm"), key=lambda k: val[k])
+
+    lr = fit_blend(tr)
+    model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
+             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}}
+    fitted = {"blend": lr}
+    for kind in ("logit_all", "gbm"):
+        fitted[kind] = make(kind).fit(feat_matrix(tr), tr["y"])
+    te["p_blend"] = pred("blend", lr, te)
+    te["p_all"] = pred("logit_all", fitted["logit_all"], te)
+    te["p_gbm"] = pred("gbm", fitted["gbm"], te)
+    te["p_best"] = te[{"blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]]
+    model["_pipe"] = None if chosen == "blend" else fitted[chosen]
 
     # 3) Score on unseen later data
-    scores = pd.DataFrame({
-        "Model": ["Kalshi price (mid)", "Statistical model", "V7 blend"],
-        "Brier (lower=better)": [brier(te["mid"], te["y"]), brier(te["p_stat"], te["y"]), brier(te["p_blend"], te["y"])],
-        "Log loss (lower=better)": [logloss(te["mid"], te["y"]), logloss(te["p_stat"], te["y"]), logloss(te["p_blend"], te["y"])],
-        "Accuracy": [np.mean((te["mid"] > .5) == te["y"]), np.mean((te["p_stat"] > .5) == te["y"]), np.mean((te["p_blend"] > .5) == te["y"])],
-    })
-    diff = (te["mid"] - te["y"]) ** 2 - (te["p_blend"] - te["y"]) ** 2   # >0 means blend better
+    names = {"mid": "Kalshi price", "p_stat": "Statistical model", "p_blend": "Blend (3 inputs)",
+             "p_all": "All features (logistic)", "p_gbm": "All features (gradient boosting)"}
+    chosen_col = {"blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]
+    scores = pd.DataFrame([{
+        "Model": names[c] + ("  ← IN USE" if c == chosen_col else ""),
+        "Brier (lower=better)": brier(te[c], te["y"]),
+        "Log loss (lower=better)": logloss(te[c], te["y"]),
+        "Accuracy": float(np.mean((te[c] > .5) == te["y"]))} for c in names])
+    diff = (te["mid"] - te["y"]) ** 2 - (te["p_best"] - te["y"]) ** 2   # >0 means chosen model better
     d_lo, d_hi = bootstrap_mean_ci(diff, te["w"])
 
     by_min = te.groupby("minute").apply(lambda g: pd.Series({
-        "Kalshi Brier": brier(g["mid"], g["y"]), "Blend Brier": brier(g["p_blend"], g["y"]),
-        "Stat Brier": brier(g["p_stat"], g["y"]), "Blend accuracy": float(np.mean((g["p_blend"] > .5) == g["y"])),
+        "Kalshi Brier": brier(g["mid"], g["y"]), "Blend Brier": brier(g["p_best"], g["y"]),
+        "Stat Brier": brier(g["p_stat"], g["y"]), "Blend accuracy": float(np.mean((g["p_best"] > .5) == g["y"])),
         "Kalshi accuracy": float(np.mean((g["mid"] > .5) == g["y"])), "rows": len(g)}), include_groups=False)
 
-    trades = simulate_trades(te, "p_blend", threshold, contracts)
+    trades = simulate_trades(te, "p_best", threshold, contracts)
     t_lo, t_hi = bootstrap_mean_ci(trades["pnl"]) if len(trades) else (np.nan, np.nan)
     thr_table = []
     for t in (0.01, 0.02, 0.03, 0.05, 0.08):
-        tt = simulate_trades(te, "p_blend", t, contracts)
+        tt = simulate_trades(te, "p_best", t, contracts)
         thr_table.append({"Edge threshold": f"{t*100:.0f}¢", "Trades": len(tt),
                           "Win rate": (tt["pnl"] > 0).mean() if len(tt) else np.nan,
                           "Avg P&L per contract": tt["pnl"].mean() if len(tt) else np.nan,
@@ -507,6 +596,8 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
         "brier_gain": float(diff.mean()), "brier_gain_ci": [d_lo, d_hi],
         "threshold": threshold, "validated": validated,
         "acc_by_minute": {str(int(m)): float(a) for m, a in by_min["Blend accuracy"].items()},
+        "kalshi_acc_by_minute": {str(int(m)): float(a) for m, a in by_min["Kalshi accuracy"].items()},
+        "scores": scores.to_dict("records"), "test_rows": int(len(te)),
     })
     return {"model": model, "scores": scores, "by_minute": by_min, "trades": trades,
             "trade_ci": (t_lo, t_hi), "thr_table": pd.DataFrame(thr_table), "k_losses": (grid, losses)}
@@ -516,12 +607,40 @@ def model_path(asset):
     return os.path.join(HERE, f"v7_model_{asset}.json")
 
 
-def load_model(asset):
+def save_model(asset, model):
+    import pickle
+    meta = {k: v for k, v in model.items() if k != "_pipe"}
+    if model.get("_pipe") is not None:
+        with open(model_path(asset) + ".pkl", "wb") as f:
+            pickle.dump(model["_pipe"], f)
+    with open(model_path(asset), "w") as f:
+        json.dump(meta, f, indent=2)
+
+
+def load_model(asset, with_pipe=False):
     try:
         with open(model_path(asset)) as f:
-            return json.load(f)
+            m = json.load(f)
     except (OSError, ValueError):
         return None
+    if with_pipe and m.get("kind", "blend") != "blend":
+        try:
+            import pickle
+            with open(model_path(asset) + ".pkl", "rb") as f:
+                m["_pipe"] = pickle.load(f)
+        except Exception:  # noqa: BLE001
+            m["kind"] = "blend"
+    return m
+
+
+def predict_final(model, p_stat, p_mkt, feats):
+    """Probability of UP from the model the backtest picked (falls back to the 3-input blend)."""
+    if not model or p_mkt is None or not np.isfinite(p_mkt):
+        return None
+    if model.get("kind", "blend") != "blend" and model.get("_pipe") is not None:
+        row = pd.DataFrame([{**feats, "p_stat": p_stat, "mid": p_mkt}])
+        return float(model["_pipe"].predict_proba(feat_matrix(row))[0, 1])
+    return blend_prob(model, p_stat, p_mkt, feats.get("zmom5", 0.0))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -611,13 +730,12 @@ class Poller:
     def _train(self):
         """Train automatically when no model exists (e.g. after the app restarts)."""
         try:
-            note("Auto-training", True, "downloading 7 days of Kalshi results…")
-            mk = kalshi_settled(self.series, 7)
+            note("Auto-training", True, f"downloading {TRAIN_DAYS} days of Kalshi results…")
+            mk = kalshi_settled(self.series, TRAIN_DAYS)
             kc = kalshi_candles(self.series, mk)
             candles = price_candles(self.asset, mk["open"].min() - 8 * 3600, mk["close"].max())
             res = run_backtest(build_dataset(mk, candles, kc))
-            with open(model_path(self.asset), "w") as f:
-                json.dump(res["model"], f, indent=2)
+            save_model(self.asset, res["model"])
             self.aux["t"] = 0          # reload model on next step
             note("Auto-training", True, "done")
         except Exception as e:  # noqa: BLE001
@@ -628,14 +746,25 @@ class Poller:
     def _step(self):
         asset, series, aux = self.asset, self.series, self.aux
         now = time.time()
-        if load_model(asset) is None and not self.training and now - aux.get("train_try", 0) > 600:
+        meta = load_model(asset)
+        stale = False
+        if meta and meta.get("trained_at"):
+            try:
+                age = now - pd.Timestamp(meta["trained_at"]).timestamp()
+                stale = age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta or "kind" not in meta
+            except Exception:  # noqa: BLE001
+                stale = True
+        if (meta is None or stale) and not self.training and now - aux.get("train_try", 0) > 600:
             import threading
             self.training, aux["train_try"] = True, now
             threading.Thread(target=self._train, daemon=True).start()
         if now - aux.get("t", 0) > 30 or "sigma" not in aux:
             self._set(msg="Loading price history and volatility…")
             c = price_candles(asset, now - 6 * 3600, now)
-            aux["sigma"] = float(vol_series(c).iloc[-1])
+            cf = candle_feats(c).ffill()
+            aux["sigma"] = float(cf["sigma"].iloc[-1])
+            aux["lvolr"] = float(np.nan_to_num(cf["lvolr"].iloc[-1]))
+            aux["lvreg"] = float(np.nan_to_num(cf["lvreg"].iloc[-1]))
             aux["c"] = c
             try:
                 rs = recent_settled(series, 12)
@@ -644,7 +773,7 @@ class Poller:
                 note("Kalshi settlements", True)
             except Exception as e:  # noqa: BLE001
                 note("Kalshi settlements", False, e)
-            aux["model"] = load_model(asset)
+            aux["model"] = load_model(asset, with_pipe=True)
             aux["t"] = now
         if now - aux.get("bf", 0) > 60:
             try:
@@ -672,12 +801,32 @@ class Poller:
         obs_avg = float(np.mean(obs)) if tau <= AVG and obs else None
         p_stat = settle_prob(S, K, tau, sigma, model["k"] if model else 1.0, obs_avg)
         c = aux.get("c")
-        zmom = 0.0
-        if c is not None and len(c) > 6:
-            zmom = math.log(price / c["close"].iloc[-6]) / (sigma * math.sqrt(5))
+        cl = c["close"] if c is not None else pd.Series(dtype=float)
+
+        def zm(n):
+            if len(cl) > n:
+                return math.log(price / cl.iloc[-n]) / (sigma * math.sqrt(n))
+            return 0.0
         bid, ask = mk["yes_bid"], mk["yes_ask"]
         p_mkt = (bid + ask) / 2 if (0 < bid < ask < 1 and ask - bid <= 0.10) else None
-        p_blend = blend_prob(model, p_stat, p_mkt, zmom) if tau > AVG else None
+        mids = aux.setdefault("mids", [])
+        if p_mkt is not None:
+            mids.append((now, mk["ticker"], p_mkt))
+            del mids[:-600]
+
+        def dmid(back):
+            if p_mkt is None:
+                return 0.0
+            old = [m for t, tk, m in mids if tk == mk["ticker"] and abs((now - back) - t) <= 20]
+            return float(logit(p_mkt) - logit(old[0])) if old else 0.0
+        feats = {"zmom1": zm(1), "zmom5": zm(5), "zmom15": zm(15), "dmid1": dmid(60), "dmid3": dmid(180),
+                 "lvolr": aux.get("lvolr", 0.0), "lvreg": aux.get("lvreg", 0.0),
+                 "minute": (now - mk["open"]) / 60, "hour": datetime.fromtimestamp(now, timezone.utc).hour}
+        try:
+            p_blend = predict_final(model, p_stat, p_mkt, feats) if tau > AVG else None
+        except Exception as e:  # noqa: BLE001
+            note("Model", False, e)
+            p_blend = blend_prob(model, p_stat, p_mkt, feats["zmom5"]) if tau > AVG else None
         p_final = p_blend if p_blend is not None else p_stat
 
         # logging, openings, paper trades
@@ -712,7 +861,8 @@ class Poller:
         self._set(ready=True, no_market=False, t=now, price=price, src=src, offset=offset, sigma=sigma,
                   strike=K, close=mk["close"], open=mk["open"], ticker=mk["ticker"], S=S,
                   p_stat=p_stat, p_mkt=p_mkt, p_blend=p_blend, p_final=p_final,
-                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, training=self.training)
+                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, training=self.training,
+                  kind=(model or {}).get("kind", "blend"))
 
 
 def get_poller(asset):
@@ -745,6 +895,9 @@ def app():
     if acc:
         st.sidebar.caption("Past accuracy by lock minute: " +
                            ", ".join(f"m{m} {acc[str(m)]:.0%}" for m in (1, 3, 5, 7, 9, 10, 11, 12, 13) if str(m) in acc))
+    if model:
+        st.sidebar.caption(f"Model in use: **{KIND_NAMES.get(model.get('kind', 'blend'))}** "
+                           f"(retrains every {RETRAIN_HOURS}h on {TRAIN_DAYS} days)")
     with st.sidebar.expander("Advanced (betting-value settings)"):
         threshold = st.slider("Value needed to log a practice trade (¢)", 1, 10, 3) / 100
         contracts = st.number_input("Typical order size (contracts)", 1, 500, 10)
@@ -836,7 +989,7 @@ def app():
                     st.caption("Final call for this window was missed (app wasn't open at the lock time). "
                                "The next window will have one.")
             if stt.get("training"):
-                st.caption("Training the model on the last 7 days of Kalshi results in the background (≈3 min)…")
+                st.caption(f"Training on the last {TRAIN_DAYS} days of Kalshi results in the background (≈5–8 min)…")
 
             a, b, cc = st.columns(3)
             a.metric(f"{asset} now", f"${price:,.2f}")
@@ -925,8 +1078,8 @@ def app():
                     st.write("Building features and training…")
                     df = build_dataset(mk, candles, kc)
                     res = run_backtest(df, threshold=threshold, contracts=contracts)
-                    with open(model_path(asset), "w") as f:
-                        json.dump(res["model"], f, indent=2)
+                    save_model(asset, res["model"])
+                    get_poller(asset).aux["t"] = 0
                     st.session_state["bt"] = res
                     status.update(label="Done", state="complete")
             except Exception as e:  # noqa: BLE001
@@ -957,12 +1110,23 @@ def app():
                 st.line_chart(tr["pnl"].cumsum().reset_index(drop=True), y_label="Cumulative P&L per contract ($)")
             st.markdown("**Accuracy by minute into the contract** (Brier, lower is better)")
             st.dataframe(res["by_minute"].style.format("{:.4f}", subset=["Kalshi Brier", "Blend Brier", "Stat Brier"]))
-            st.caption(f"Fitted volatility multiplier k = {m['k']:.2f}. Blend weights (stat, Kalshi, momentum) = "
-                       f"{', '.join(f'{c:.2f}' for c in m['coef'])}. Fills at the minute-close ask are optimistic: "
+            st.caption(f"Model picked on validation data: {KIND_NAMES.get(m.get('kind'))}. Fitted volatility "
+                       f"multiplier k = {m['k']:.2f}. Fills at the minute-close ask are optimistic: "
                        "real fills, size, and latency will be worse.")
         elif model:
-            st.info(f"Saved model from {model['trained_at']} — validated: {model['validated']}. "
-                    "Run again to see full results.")
+            st.markdown(f"**Model in use: {KIND_NAMES.get(model.get('kind', 'blend'))}** · trained "
+                        f"{model['trained_at']} on {model.get('train_windows', '?')} contracts, tested on "
+                        f"{model.get('test_windows', '?')} newer ones. Retrains automatically every {RETRAIN_HOURS}h.")
+            if model.get("scores"):
+                st.dataframe(pd.DataFrame(model["scores"]).style.format({"Brier (lower=better)": "{:.4f}",
+                             "Log loss (lower=better)": "{:.4f}", "Accuracy": "{:.1%}"}), hide_index=True)
+            if model.get("acc_by_minute"):
+                am, ak = model["acc_by_minute"], model.get("kalshi_acc_by_minute", {})
+                st.dataframe(pd.DataFrame([{"Minute": int(k), "Time left": f"{15 - int(k)}:00",
+                                            "Model accuracy": v, "Kalshi accuracy": ak.get(k)}
+                                           for k, v in sorted(am.items(), key=lambda x: int(x[0]))]
+                                          ).style.format({"Model accuracy": "{:.1%}", "Kalshi accuracy": "{:.1%}"},
+                                                         na_rep="–"), hide_index=True)
 
     # ---------------- Live track record ----------------
     with tab_perf:
