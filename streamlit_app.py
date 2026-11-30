@@ -53,6 +53,14 @@ TAKER_RATE = 0.07     # Kalshi general taker fee: ceil(0.07 * C * P * (1-P)) to 
 VOL_HALFLIFE = 30     # minutes, EWMA volatility
 BASIS_HALFLIFE = 4    # contracts, EWMA of BRTI-minus-Coinbase gap
 
+# Force IPv4: some cloud hosts have no IPv6 route, which makes every request wait out its timeout.
+try:
+    import socket as _socket
+    import urllib3.util.connection as _u3c
+    _u3c.allowed_gai_family = lambda: _socket.AF_INET
+except Exception:  # noqa: BLE001
+    pass
+
 _session = requests.Session()
 _session.headers["User-Agent"] = "kalshi-v7-research"
 
@@ -62,15 +70,20 @@ _session.headers["User-Agent"] = "kalshi-v7-research"
 # ----------------------------------------------------------------------------------------------
 def get_json(url, params=None, tries=5, timeout=12):
     last = None
+    host = url.split("/")[2]
     for i in range(tries):
+        t0 = time.time()
         try:
-            r = _session.get(url, params=params, timeout=timeout)
+            STATUS["_last request"] = (True, f"{host} (try {i + 1})", time.strftime("%H:%M:%S", time.gmtime()))
+            r = _session.get(url, params=params, timeout=(4, timeout))
+            print(f"[v7] {host} {r.status_code} {time.time() - t0:.1f}s", flush=True)
             if r.status_code == 429:
                 time.sleep(1.5 * (i + 1))
                 continue
             r.raise_for_status()
             return r.json()
         except requests.RequestException as e:
+            print(f"[v7] {host} FAILED after {time.time() - t0:.1f}s: {e}", flush=True)
             last = e
             time.sleep(1.0 * (i + 1))
     raise RuntimeError(f"Request failed: {url} ({last})")
