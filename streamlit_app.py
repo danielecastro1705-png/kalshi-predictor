@@ -768,13 +768,13 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
         inner[kind] = f
         val[kind] = logloss(pred(kind, f, iva)[vl], iva["y"][vl])
     chosen = min(("kalshi",) + KINDS, key=lambda k: val[k])
-    if chosen != "kalshi" and val[chosen] > val["kalshi"] - 0.002:
+    if chosen != "kalshi" and val[chosen] > val["kalshi"] - 0.015:   # live test 2026-11-30: small wins didn't hold up
         chosen = "kalshi"          # must beat Kalshi's own price by a clear margin, not by luck
     p_val = iva["mid"].to_numpy() if chosen == "kalshi" else pred(chosen, inner[chosen], iva)
 
     lr = fit_blend(tr)
     model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
-             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 4, "k_iv": k_iv}
+             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 5, "k_iv": k_iv}
     fitted = {"blend": lr}
     for kind in KINDS[1:]:
         fitted[kind] = fit(kind, tr)
@@ -1026,7 +1026,7 @@ class Poller:
             try:
                 age = now - pd.Timestamp(meta["trained_at"]).timestamp()
                 stale = (age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta
-                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 4)
+                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 5)
             except Exception:  # noqa: BLE001
                 stale = True
         if (meta is None or stale) and not self.training and now - aux.get("train_try", 0) > 600:
