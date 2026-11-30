@@ -171,7 +171,8 @@ def note(source, ok, msg=""):
 
 
 def _bitstamp_candles(pair, start_ts, end_ts, progress=None):
-    frames, t = [], int(start_ts)
+    start_ts, end_ts = int(start_ts), int(end_ts)
+    frames, t = [], start_ts
     total = max(1, end_ts - start_ts)
     while t < end_ts:
         j = get_json(f"{BITSTAMP}/ohlc/{pair}/", {"step": 60, "limit": 1000, "start": t}, tries=3, timeout=8)
@@ -234,7 +235,8 @@ def spot_price(asset):
 
 def coinbase_candles(product, start_ts, end_ts, progress=None):
     """1-minute candles indexed by candle END time (unix seconds). Columns: open high low close."""
-    frames, step, t = [], 300 * 60, int(start_ts)
+    start_ts, end_ts = int(start_ts), int(end_ts)
+    frames, step, t = [], 300 * 60, start_ts
     n_chunks = max(1, math.ceil((end_ts - start_ts) / step))
     i = 0
     while t < end_ts:
