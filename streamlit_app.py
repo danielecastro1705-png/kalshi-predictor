@@ -36,7 +36,6 @@ KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
 ASSETS = {
     "BTC": {"series": "KXBTC15M", "product": "BTC-USD", "kraken": "XBTUSD", "bitstamp": "btcusd"},
-    "ETH": {"series": "KXETH15M", "product": "ETH-USD", "kraken": "ETHUSD", "bitstamp": "ethusd"},
 }
 KRAKEN = "https://api.kraken.com/0/public"
 BITSTAMP = "https://www.bitstamp.net/api/v2"
@@ -311,6 +310,8 @@ def db():
         CREATE TABLE IF NOT EXISTS paper (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER,
             side TEXT, price REAL, fee REAL, prob REAL, edge REAL);
         CREATE TABLE IF NOT EXISTS results (ticker TEXT PRIMARY KEY, y INTEGER);
+        CREATE TABLE IF NOT EXISTS finals (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER, minute INTEGER,
+            p REAL);
     """)
     return con
 
@@ -486,7 +487,8 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
 
     by_min = te.groupby("minute").apply(lambda g: pd.Series({
         "Kalshi Brier": brier(g["mid"], g["y"]), "Blend Brier": brier(g["p_blend"], g["y"]),
-        "Stat Brier": brier(g["p_stat"], g["y"]), "rows": len(g)}), include_groups=False)
+        "Stat Brier": brier(g["p_stat"], g["y"]), "Blend accuracy": float(np.mean((g["p_blend"] > .5) == g["y"])),
+        "Kalshi accuracy": float(np.mean((g["mid"] > .5) == g["y"])), "rows": len(g)}), include_groups=False)
 
     trades = simulate_trades(te, "p_blend", threshold, contracts)
     t_lo, t_hi = bootstrap_mean_ci(trades["pnl"]) if len(trades) else (np.nan, np.nan)
@@ -504,6 +506,7 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
         "train_windows": int((train["w"].nunique())), "test_windows": int(test["w"].nunique()),
         "brier_gain": float(diff.mean()), "brier_gain_ci": [d_lo, d_hi],
         "threshold": threshold, "validated": validated,
+        "acc_by_minute": {str(int(m)): float(a) for m, a in by_min["Blend accuracy"].items()},
     })
     return {"model": model, "scores": scores, "by_minute": by_min, "trades": trades,
             "trade_ci": (t_lo, t_hi), "thr_table": pd.DataFrame(thr_table), "k_losses": (grid, losses)}
@@ -580,7 +583,8 @@ class Poller:
         self.series = ASSETS[asset]["series"]
         self.lock = threading.Lock()
         self.state = {"ready": False, "msg": "Starting up…"}
-        self.settings = {"threshold": 0.03, "contracts": 10}
+        self.settings = {"threshold": 0.03, "contracts": 10, "final_minute": 10}
+        self.training = False
         self.buf, self.aux = [], {}
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -604,9 +608,30 @@ class Poller:
                 self._set(error=str(e)[:300])
             time.sleep(max(0.5, 2 - (time.time() - t0)))
 
+    def _train(self):
+        """Train automatically when no model exists (e.g. after the app restarts)."""
+        try:
+            note("Auto-training", True, "downloading 7 days of Kalshi results…")
+            mk = kalshi_settled(self.series, 7)
+            kc = kalshi_candles(self.series, mk)
+            candles = price_candles(self.asset, mk["open"].min() - 8 * 3600, mk["close"].max())
+            res = run_backtest(build_dataset(mk, candles, kc))
+            with open(model_path(self.asset), "w") as f:
+                json.dump(res["model"], f, indent=2)
+            self.aux["t"] = 0          # reload model on next step
+            note("Auto-training", True, "done")
+        except Exception as e:  # noqa: BLE001
+            note("Auto-training", False, e)
+        finally:
+            self.training = False
+
     def _step(self):
         asset, series, aux = self.asset, self.series, self.aux
         now = time.time()
+        if load_model(asset) is None and not self.training and now - aux.get("train_try", 0) > 600:
+            import threading
+            self.training, aux["train_try"] = True, now
+            threading.Thread(target=self._train, daemon=True).start()
         if now - aux.get("t", 0) > 30 or "sigma" not in aux:
             self._set(msg="Loading price history and volatility…")
             c = price_candles(asset, now - 6 * 3600, now)
@@ -662,6 +687,10 @@ class Poller:
             con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
             aux["last_log"] = now
+        fm = int(self.settings.get("final_minute", 10))
+        if fm * 60 <= now - mk["open"] <= fm * 60 + 90:
+            con.execute("INSERT OR IGNORE INTO finals VALUES (?,?,?,?,?)",
+                        (mk["ticker"], asset, int(now), fm, p_final))
         if 60 <= now - mk["open"] <= 120:
             con.execute("INSERT OR IGNORE INTO openings VALUES (?,?,?,?,?,?)",
                         (mk["ticker"], asset, int(now), p_stat, p_mkt, p_blend))
@@ -678,11 +707,12 @@ class Poller:
                              prob - pr - fee_per_contract(pr, n)))
         con.commit()
         op = con.execute("SELECT p_stat, p_mkt, p_blend FROM openings WHERE ticker=?", (mk["ticker"],)).fetchone()
+        fin = con.execute("SELECT p, minute FROM finals WHERE ticker=?", (mk["ticker"],)).fetchone()
         con.close()
         self._set(ready=True, no_market=False, t=now, price=price, src=src, offset=offset, sigma=sigma,
                   strike=K, close=mk["close"], open=mk["open"], ticker=mk["ticker"], S=S,
                   p_stat=p_stat, p_mkt=p_mkt, p_blend=p_blend, p_final=p_final,
-                  yes_bid=bid, yes_ask=ask, opening=op)
+                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, training=self.training)
 
 
 def get_poller(asset):
@@ -703,14 +733,23 @@ def app():
     st.set_page_config(page_title="Kalshi Predictor V7", layout="wide")
     st.title("Kalshi 15-Minute Predictor — V7")
 
-    asset = st.sidebar.selectbox("Market", list(ASSETS), index=0)
+    asset = "BTC"
+    model = load_model(asset)
     series, product = ASSETS[asset]["series"], ASSETS[asset]["product"]
+    acc = (model or {}).get("acc_by_minute", {})
+    final_minute = st.sidebar.slider("Lock the FINAL CALL at minute", 1, 13, 10,
+                                     help="Later = more accurate, but Kalshi's price will already reflect it.")
+    st.sidebar.caption(f"= {15 - final_minute}:00 left in the window. " + (
+        f"Past accuracy at this point: **{acc[str(final_minute)]:.0%}**" if str(final_minute) in acc
+        else "Accuracy appears once the model has trained."))
+    if acc:
+        st.sidebar.caption("Past accuracy by lock minute: " +
+                           ", ".join(f"m{m} {acc[str(m)]:.0%}" for m in (1, 3, 5, 7, 9, 10, 11, 12, 13) if str(m) in acc))
     with st.sidebar.expander("Advanced (betting-value settings)"):
         threshold = st.slider("Value needed to log a practice trade (¢)", 1, 10, 3) / 100
         contracts = st.number_input("Typical order size (contracts)", 1, 500, 10)
     st.sidebar.caption("V7 only predicts. It never places orders.")
 
-    model = load_model(asset)
 
     def show_status():
         with st.expander("Connection status"):
@@ -734,7 +773,7 @@ def app():
                        "Keep paper trading to confirm it live.")
 
         poller = get_poller(asset)
-        poller.settings.update(threshold=threshold, contracts=contracts)
+        poller.settings.update(threshold=threshold, contracts=contracts, final_minute=final_minute)
 
         @st.fragment(run_every=2)
         def live():
@@ -774,16 +813,30 @@ def app():
                 f"<div style='font-size:16px;opacity:.95'>{level_now} · {int(tau // 60)}:{int(tau % 60):02d} left · "
                 f"target ${K:,.2f}</div></div>", unsafe_allow_html=True)
 
-            op = stt.get("opening")
-            if op:
-                p_open = op[2] if op[2] is not None else op[0]
-                s_o, pct_o, lvl_o = call_of(p_open)
-                st.markdown(f"**Opening call (locked at minute 1): {s_o} · {pct_o:.0%} ({lvl_o})**")
-            elif time.time() - stt["open"] < 120:
-                st.caption("Opening call locks in at minute 1 of this window.")
+            fin = stt.get("final")
+            elapsed = time.time() - stt["open"]
+            if fin:
+                s_f, pct_f, lvl_f = call_of(fin[0])
+                fcol = "#16a34a" if s_f == "UP" else "#dc2626"
+                hist_acc = acc.get(str(int(fin[1])))
+                st.markdown(
+                    f"<div style='border:3px solid {fcol};border-radius:14px;padding:12px 18px;text-align:center'>"
+                    f"<div style='font-size:14px'>FINAL CALL · locked at minute {int(fin[1])}</div>"
+                    f"<div style='font-size:34px;font-weight:800;color:{fcol}'>{s_f} · {pct_f:.0%}</div>"
+                    f"<div style='font-size:14px'>{lvl_f}" +
+                    (f" · past accuracy at this point {hist_acc:.0%}" if hist_acc else "") +
+                    "</div></div>", unsafe_allow_html=True)
             else:
-                st.caption("Opening call for this window was missed (app wasn't running at minute 1). "
-                           "The next window will have one.")
+                lock_at = final_minute * 60
+                if elapsed < lock_at:
+                    wait = lock_at - elapsed
+                    st.info(f"**FINAL CALL locks in {int(wait // 60)}:{int(wait % 60):02d}** (at minute {final_minute}). "
+                            "The live box above is the early read and can still flip.")
+                else:
+                    st.caption("Final call for this window was missed (app wasn't open at the lock time). "
+                               "The next window will have one.")
+            if stt.get("training"):
+                st.caption("Training the model on the last 7 days of Kalshi results in the background (≈3 min)…")
 
             a, b, cc = st.columns(3)
             a.metric(f"{asset} now", f"${price:,.2f}")
@@ -794,8 +847,8 @@ def app():
             try:
                 con = db()
                 hist = pd.read_sql_query(
-                    "SELECT o.ticker, o.p_stat, o.p_blend, r.y FROM openings o JOIN results r ON o.ticker=r.ticker "
-                    "WHERE o.asset=? AND r.y>=0 ORDER BY o.ts DESC LIMIT 10", con, params=(asset,))
+                    "SELECT f.ticker, f.p AS p_blend, f.p AS p_stat, f.minute, r.y FROM finals f JOIN results r "
+                    "ON f.ticker=r.ticker WHERE f.asset=? AND r.y>=0 ORDER BY f.ts DESC LIMIT 10", con, params=(asset,))
                 con.close()
             except Exception:  # noqa: BLE001
                 hist = pd.DataFrame()
@@ -807,7 +860,7 @@ def app():
                     ok = (sd == "UP") == (r["y"] == 1)
                     right += ok
                     marks.append(f"{'✅' if ok else '❌'} {sd}")
-                st.markdown(f"**Last {len(hist)} opening calls: {right}/{len(hist)} right** — " + " · ".join(marks))
+                st.markdown(f"**Last {len(hist)} final calls: {right}/{len(hist)} right** — " + " · ".join(marks))
             else:
                 st.caption("Scorecard: results show up here a few minutes after each window closes.")
 
