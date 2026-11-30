@@ -705,9 +705,10 @@ def app():
 
     asset = st.sidebar.selectbox("Market", list(ASSETS), index=0)
     series, product = ASSETS[asset]["series"], ASSETS[asset]["product"]
-    threshold = st.sidebar.slider("Edge needed to signal (¢ per contract, after fees)", 1, 10, 3) / 100
-    contracts = st.sidebar.number_input("Contracts per paper trade (affects fee rounding)", 1, 500, 10)
-    st.sidebar.caption("Paper trading only. V7 never places orders.")
+    with st.sidebar.expander("Advanced (betting-value settings)"):
+        threshold = st.slider("Value needed to log a practice trade (¢)", 1, 10, 3) / 100
+        contracts = st.number_input("Typical order size (contracts)", 1, 500, 10)
+    st.sidebar.caption("V7 only predicts. It never places orders.")
 
     model = load_model(asset)
 
@@ -755,42 +756,76 @@ def app():
             p_stat, p_mkt, p_blend, p_final = stt["p_stat"], stt["p_mkt"], stt["p_blend"], stt["p_final"]
             bid, ask = stt["yes_bid"], stt["yes_ask"]
 
-            a, b, cc, d = st.columns(4)
-            a.metric(f"{asset} ({src})", f"${price:,.2f}", f"index-adjusted {offset:+.2f}")
-            b.metric("Kalshi target", f"${K:,.2f}", f"{S - K:+.2f} vs target")
-            cc.metric("Time left", f"{int(tau // 60)}:{int(tau % 60):02d}")
-            d.metric("Volatility (1-min)", f"{sigma:.4%}")
+            def call_of(p):
+                side = "UP" if p >= 0.5 else "DOWN"
+                conf = abs(p - 0.5)
+                level = "Toss-up" if conf < 0.05 else ("Lean" if conf < 0.15 else "Strong")
+                return side, (p if side == "UP" else 1 - p), level
 
-            st.divider()
-            x, y_, z = st.columns(3)
-            x.metric("Statistical model — UP", f"{p_stat:.1%}")
-            y_.metric("Kalshi price — UP", f"{p_mkt:.1%}" if p_mkt is not None else "n/a")
-            z.metric("V7 final forecast — UP", f"{p_final:.1%}",
-                     None if p_blend is not None else "blend unavailable, using stat")
-            st.progress(min(max(p_final, 0.0), 1.0))
-
-            sig_txt, side = "No edge after fees — no trade.", None
-            if p_mkt is not None:
-                ya, na = ask, 1 - bid
-                e_yes = p_final - ya - fee_per_contract(ya, contracts)
-                e_no = (1 - p_final) - na - fee_per_contract(na, contracts)
-                e1, e2 = st.columns(2)
-                e1.metric(f"Buy YES at {ya*100:.1f}¢ → edge", f"{e_yes*100:+.1f}¢")
-                e2.metric(f"Buy NO at {na*100:.1f}¢ → edge", f"{e_no*100:+.1f}¢")
-                best = max(e_yes, e_no)
-                if best >= threshold and tau > AVG:
-                    side = "YES" if e_yes >= e_no else "NO"
-                    sig_txt = f"PAPER SIGNAL: buy {side} (edge {best*100:.1f}¢ after fees)"
-            (st.success if side else st.info)(sig_txt)
+            # ---- the answer, big and plain ----
+            side_now, pct_now, level_now = call_of(p_final)
+            color = "#16a34a" if side_now == "UP" else "#dc2626"
+            arrow = "▲" if side_now == "UP" else "▼"
+            st.markdown(
+                f"<div style='border-radius:14px;padding:18px 20px;background:{color};color:white;"
+                f"text-align:center;margin:4px 0 10px'>"
+                f"<div style='font-size:15px;opacity:.9'>Prediction for this 15-minute window (updates live)</div>"
+                f"<div style='font-size:44px;font-weight:800;line-height:1.1'>{arrow} {side_now} · {pct_now:.0%}</div>"
+                f"<div style='font-size:16px;opacity:.95'>{level_now} · {int(tau // 60)}:{int(tau % 60):02d} left · "
+                f"target ${K:,.2f}</div></div>", unsafe_allow_html=True)
 
             op = stt.get("opening")
             if op:
-                txt = f"Locked opening forecast (minute 1): stat {op[0]:.1%}"
-                if op[1] is not None:
-                    txt += f" · Kalshi {op[1]:.1%}"
-                if op[2] is not None:
-                    txt += f" · V7 blend {op[2]:.1%}"
-                st.caption(txt)
+                p_open = op[2] if op[2] is not None else op[0]
+                s_o, pct_o, lvl_o = call_of(p_open)
+                st.markdown(f"**Opening call (locked at minute 1): {s_o} · {pct_o:.0%} ({lvl_o})**")
+            elif time.time() - stt["open"] < 120:
+                st.caption("Opening call locks in at minute 1 of this window.")
+            else:
+                st.caption("Opening call for this window was missed (app wasn't running at minute 1). "
+                           "The next window will have one.")
+
+            a, b, cc = st.columns(3)
+            a.metric(f"{asset} now", f"${price:,.2f}")
+            b.metric("Kalshi target", f"${K:,.2f}", f"{S - K:+.2f} vs target")
+            cc.metric("Time left", f"{int(tau // 60)}:{int(tau % 60):02d}")
+
+            # ---- recent calls scorecard ----
+            try:
+                con = db()
+                hist = pd.read_sql_query(
+                    "SELECT o.ticker, o.p_stat, o.p_blend, r.y FROM openings o JOIN results r ON o.ticker=r.ticker "
+                    "WHERE o.asset=? AND r.y>=0 ORDER BY o.ts DESC LIMIT 10", con, params=(asset,))
+                con.close()
+            except Exception:  # noqa: BLE001
+                hist = pd.DataFrame()
+            if len(hist):
+                marks, right = [], 0
+                for _, r in hist.iterrows():
+                    pp = r["p_blend"] if pd.notna(r["p_blend"]) else r["p_stat"]
+                    sd = "UP" if pp >= 0.5 else "DOWN"
+                    ok = (sd == "UP") == (r["y"] == 1)
+                    right += ok
+                    marks.append(f"{'✅' if ok else '❌'} {sd}")
+                st.markdown(f"**Last {len(hist)} opening calls: {right}/{len(hist)} right** — " + " · ".join(marks))
+            else:
+                st.caption("Scorecard: results show up here a few minutes after each window closes.")
+
+            with st.expander("Details: model vs Kalshi, and betting value (optional)"):
+                x, y_, z = st.columns(3)
+                x.metric("Statistical model — UP", f"{p_stat:.1%}")
+                y_.metric("Kalshi price — UP", f"{p_mkt:.1%}" if p_mkt is not None else "n/a")
+                z.metric("V7 final — UP", f"{p_final:.1%}")
+                st.caption(f"Volatility {sigma:.4%}/min · price source {src} · index adjustment {offset:+.2f}")
+                if p_mkt is not None:
+                    ya, na = ask, 1 - bid
+                    e_yes = p_final - ya - fee_per_contract(ya, contracts)
+                    e_no = (1 - p_final) - na - fee_per_contract(na, contracts)
+                    e1, e2 = st.columns(2)
+                    e1.metric(f"YES costs {ya*100:.1f}¢ → value", f"{e_yes*100:+.1f}¢")
+                    e2.metric(f"NO costs {na*100:.1f}¢ → value", f"{e_no*100:+.1f}¢")
+                    st.caption("Value = what the contract is worth by V7's odds, minus its price and Kalshi's fee. "
+                               "Positive means the price is cheap relative to the prediction.")
 
             pts = [(datetime.fromtimestamp(t, timezone.utc), p + offset) for t, p in stt["buf"] if t >= stt["open"]]
             if len(pts) > 1:
