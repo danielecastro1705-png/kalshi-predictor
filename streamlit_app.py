@@ -389,6 +389,26 @@ def extra_feats(candles, extras):
     return out
 
 
+def kalshi_book(ticker):
+    """Order book summary: best YES/NO bids + size, contracts bid within 5c of the best, imbalance."""
+    j = get_json(f"{KALSHI}/markets/{ticker}/orderbook", {"depth": 20}, tries=1, timeout=5)
+    ob = j.get("orderbook_fp") or j.get("orderbook") or {}
+
+    def levels(side):
+        raw = ob.get(f"{side}_dollars")
+        if raw is None:                                   # older format: [[cents, qty], ...]
+            raw = [(fnum(p) / 100, q) for p, q in (ob.get(side) or [])]
+        lv = sorted(((fnum(p), fnum(q, 0.0)) for p, q in raw or []), reverse=True)
+        return [(p, q) for p, q in lv if np.isfinite(p)]
+    y, n = levels("yes"), levels("no")
+    yb, yq = (y[0] if y else (np.nan, 0.0))
+    nb, nq = (n[0] if n else (np.nan, 0.0))
+    yd5 = sum(q for p, q in y if p >= yb - 0.05) if y else 0.0
+    nd5 = sum(q for p, q in n if p >= nb - 0.05) if n else 0.0
+    imb = (yd5 - nd5) / (yd5 + nd5) if yd5 + nd5 > 0 else 0.0
+    return yb, yq, nb, nq, yd5, nd5, imb
+
+
 def kalshi_settled(series, days):
     """All settled contracts that closed in the last `days` days."""
     min_close = int(time.time() - days * 86400)
@@ -432,6 +452,8 @@ def db():
         CREATE TABLE IF NOT EXISTS kcandles (ticker TEXT, end_ts INTEGER, bid REAL, ask REAL,
             PRIMARY KEY (ticker, end_ts));
         CREATE TABLE IF NOT EXISTS kfetched (ticker TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS books (ts INTEGER, ticker TEXT, yb REAL, yq REAL, nb REAL, nq REAL,
+            yd5 REAL, nd5 REAL, imb REAL);
         CREATE TABLE IF NOT EXISTS snapshots (ts INTEGER, asset TEXT, ticker TEXT, tau REAL,
             price REAL, strike REAL, sigma REAL, p_stat REAL, p_mkt REAL, p_blend REAL,
             yes_bid REAL, yes_ask REAL);
@@ -1038,6 +1060,11 @@ class Poller:
             con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
             aux["last_log"] = now
+            try:   # order book (buyers vs sellers): logged for training future versions
+                con.execute("INSERT INTO books VALUES (?,?,?,?,?,?,?,?,?)", (int(now), mk["ticker"], *kalshi_book(mk["ticker"])))
+                note("Kalshi order book", True, "logging every 5s")
+            except Exception as e:  # noqa: BLE001
+                note("Kalshi order book", False, e)
         fm = int(self.settings.get("final_minute", 9))
         if fm * 60 <= now - mk["open"] <= fm * 60 + 90:
             tgt = self.settings.get("target")
@@ -1081,7 +1108,7 @@ class Poller:
 GH_REPO = "danielecastro1705-png/kalshi-predictor"
 GH_BRANCH = "data"
 BACKUP_EVERY = 900          # seconds
-KEEP_SNAPSHOT_DAYS = 5
+KEEP_SNAPSHOT_DAYS = 21
 
 
 def gh_token():
