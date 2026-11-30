@@ -40,7 +40,11 @@ ASSETS = {
 }
 KRAKEN = "https://api.kraken.com/0/public"
 BITSTAMP = "https://www.bitstamp.net/api/v2"
-STATUS = {}   # data source -> (ok, message, time); shown in the sidebar
+# Streamlit re-executes this file on every rerun; keep shared objects in one persistent place.
+import sys as _sys
+import types as _types
+_SHARED = _sys.modules.setdefault("_kalshi_v7_shared", _types.SimpleNamespace(status={}, pollers={}))
+STATUS = _SHARED.status   # data source -> (ok, message, time)
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "v7_data.db")
 WINDOW = 900          # seconds per contract
@@ -550,6 +554,130 @@ def backfill_results(series):
     con.close()
 
 
+
+# ----------------------------------------------------------------------------------------------
+# Background poller: fetches and logs continuously so the page only has to draw
+# ----------------------------------------------------------------------------------------------
+class Poller:
+    def __init__(self, asset):
+        import threading
+        self.asset = asset
+        self.series = ASSETS[asset]["series"]
+        self.lock = threading.Lock()
+        self.state = {"ready": False, "msg": "Starting up…"}
+        self.settings = {"threshold": 0.03, "contracts": 10}
+        self.buf, self.aux = [], {}
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            out = dict(self.state)
+            out["buf"] = list(self.buf)
+        return out
+
+    def _set(self, **kw):
+        with self.lock:
+            self.state.update(kw)
+
+    def _loop(self):
+        while True:
+            t0 = time.time()
+            try:
+                self._step()
+                self._set(error=None)
+            except Exception as e:  # noqa: BLE001
+                self._set(error=str(e)[:300])
+            time.sleep(max(0.5, 2 - (time.time() - t0)))
+
+    def _step(self):
+        asset, series, aux = self.asset, self.series, self.aux
+        now = time.time()
+        if now - aux.get("t", 0) > 30 or "sigma" not in aux:
+            self._set(msg="Loading price history and volatility…")
+            c = price_candles(asset, now - 6 * 3600, now)
+            aux["sigma"] = float(vol_series(c).iloc[-1])
+            aux["c"] = c
+            try:
+                rs = recent_settled(series, 12)
+                off = basis_offsets(rs, c).dropna() if len(rs) else pd.Series(dtype=float)
+                aux["offset"] = float(off.ewm(halflife=BASIS_HALFLIFE).mean().iloc[-1]) if len(off) else 0.0
+                note("Kalshi settlements", True)
+            except Exception as e:  # noqa: BLE001
+                note("Kalshi settlements", False, e)
+            aux["model"] = load_model(asset)
+            aux["t"] = now
+        if now - aux.get("bf", 0) > 60:
+            try:
+                backfill_results(series)
+            except Exception:  # noqa: BLE001
+                pass
+            aux["bf"] = now
+
+        mk = current_market(series)
+        price, src = spot_price(asset)
+        now = time.time()
+        with self.lock:
+            self.buf.append((now, price))
+            del self.buf[:-1500]
+            buf = list(self.buf)
+        if mk is None:
+            self._set(ready=True, no_market=True, t=now)
+            return
+
+        model, sigma = aux.get("model"), aux["sigma"]
+        offset = aux.get("offset", 0.0)
+        S = price + offset
+        K, tau = mk["strike"], mk["close"] - now
+        obs = [p + offset for t, p in buf if t >= mk["close"] - AVG]
+        obs_avg = float(np.mean(obs)) if tau <= AVG and obs else None
+        p_stat = settle_prob(S, K, tau, sigma, model["k"] if model else 1.0, obs_avg)
+        c = aux.get("c")
+        zmom = 0.0
+        if c is not None and len(c) > 6:
+            zmom = math.log(price / c["close"].iloc[-6]) / (sigma * math.sqrt(5))
+        bid, ask = mk["yes_bid"], mk["yes_ask"]
+        p_mkt = (bid + ask) / 2 if (0 < bid < ask < 1 and ask - bid <= 0.10) else None
+        p_blend = blend_prob(model, p_stat, p_mkt, zmom) if tau > AVG else None
+        p_final = p_blend if p_blend is not None else p_stat
+
+        # logging, openings, paper trades
+        thr, n = self.settings["threshold"], int(self.settings["contracts"])
+        con = db()
+        if now - aux.get("last_log", 0) >= 5:
+            con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
+            aux["last_log"] = now
+        if 60 <= now - mk["open"] <= 120:
+            con.execute("INSERT OR IGNORE INTO openings VALUES (?,?,?,?,?,?)",
+                        (mk["ticker"], asset, int(now), p_stat, p_mkt, p_blend))
+        if p_mkt is not None and tau > AVG:
+            ya, na = ask, 1 - bid
+            e_yes = p_final - ya - fee_per_contract(ya, n)
+            e_no = (1 - p_final) - na - fee_per_contract(na, n)
+            if max(e_yes, e_no) >= thr:
+                side = "YES" if e_yes >= e_no else "NO"
+                pr = ya if side == "YES" else na
+                prob = p_final if side == "YES" else 1 - p_final
+                con.execute("INSERT OR IGNORE INTO paper VALUES (?,?,?,?,?,?,?,?)",
+                            (mk["ticker"], asset, int(now), side, pr, fee_per_contract(pr, n), prob,
+                             prob - pr - fee_per_contract(pr, n)))
+        con.commit()
+        op = con.execute("SELECT p_stat, p_mkt, p_blend FROM openings WHERE ticker=?", (mk["ticker"],)).fetchone()
+        con.close()
+        self._set(ready=True, no_market=False, t=now, price=price, src=src, offset=offset, sigma=sigma,
+                  strike=K, close=mk["close"], open=mk["open"], ticker=mk["ticker"], S=S,
+                  p_stat=p_stat, p_mkt=p_mkt, p_blend=p_blend, p_final=p_final,
+                  yes_bid=bid, yes_ask=ask, opening=op)
+
+
+def get_poller(asset):
+    import threading
+    lock = _SHARED.__dict__.setdefault("lock", threading.Lock())
+    with lock:
+        if asset not in _SHARED.pollers:
+            _SHARED.pollers[asset] = Poller(asset)
+        return _SHARED.pollers[asset]
+
 # ----------------------------------------------------------------------------------------------
 # Streamlit app
 # ----------------------------------------------------------------------------------------------
@@ -589,72 +717,29 @@ def app():
             st.success("The blend beat Kalshi's price in the backtest (95% CI above zero). "
                        "Keep paper trading to confirm it live.")
 
-        if "buf" not in st.session_state:
-            st.session_state.buf = {}
-        if "aux" not in st.session_state:
-            st.session_state.aux = {}
+        poller = get_poller(asset)
+        poller.settings.update(threshold=threshold, contracts=contracts)
 
         @st.fragment(run_every=2)
         def live():
-            aux = st.session_state.aux.setdefault(asset, {})
-            buf = st.session_state.buf.setdefault(asset, [])
-            now = time.time()
-            try:
-                mk = current_market(series)
-                price, src = spot_price(asset)
-            except Exception as e:  # noqa: BLE001
-                st.error(f"Data unavailable: {e}")
+            # Drawing only: all fetching happens in the background poller thread.
+            stt = poller.snapshot()
+            if stt.get("error") and not stt.get("ready"):
+                st.warning(f"Waiting for data: {stt['error']}")
+            if not stt.get("ready"):
+                if not stt.get("error"):
+                    st.info(stt.get("msg", "Starting up… first data in a few seconds."))
                 show_status()
                 return
-            buf.append((now, price))
-            del buf[:-1200]
-
-            # refresh volatility, momentum and basis every 30 s
-            if now - aux.get("t", 0) > 30:
-                try:
-                    c = price_candles(asset, now - 6 * 3600, now)
-                    aux["sigma"] = float(vol_series(c).iloc[-1])
-                    aux["c"] = c
-                    rs = recent_settled(series, 12)
-                    if len(rs):
-                        off = basis_offsets(rs, c).dropna()
-                        aux["offset"] = float(off.ewm(halflife=BASIS_HALFLIFE).mean().iloc[-1]) if len(off) else 0.0
-                    aux["t"] = now
-                except Exception as e:  # noqa: BLE001
-                    st.caption(f"Background refresh failed: {e}")
-            if now - aux.get("bf", 0) > 60:
-                try:
-                    backfill_results(series)
-                except Exception:  # noqa: BLE001
-                    pass
-                aux["bf"] = now
-
-            if mk is None:
+            if stt.get("no_market"):
                 st.info("No open contract right now (Kalshi maintenance is 3–5 AM ET). Waiting…")
-                return
-            sigma = aux.get("sigma")
-            if not sigma:
-                st.info("Loading volatility…")
                 show_status()
                 return
-            offset = aux.get("offset", 0.0)
-            S = price + offset
-            K, tau = mk["strike"], mk["close"] - now
-            obs = [p + offset for t, p in buf if t >= mk["close"] - AVG]
-            obs_avg = float(np.mean(obs)) if tau <= AVG and obs else None
-            k = model["k"] if model else 1.0
-            p_stat = settle_prob(S, K, tau, sigma, k, obs_avg)
+            price, src, offset, sigma = stt["price"], stt["src"], stt["offset"], stt["sigma"]
+            K, tau, S = stt["strike"], max(stt["close"] - time.time(), 0), stt["S"]
+            p_stat, p_mkt, p_blend, p_final = stt["p_stat"], stt["p_mkt"], stt["p_blend"], stt["p_final"]
+            bid, ask = stt["yes_bid"], stt["yes_ask"]
 
-            c = aux.get("c")
-            zmom = 0.0
-            if c is not None and len(c) > 6:
-                zmom = math.log(price / c["close"].iloc[-6]) / (sigma * math.sqrt(5))
-            bid, ask = mk["yes_bid"], mk["yes_ask"]
-            p_mkt = (bid + ask) / 2 if (0 < bid < ask < 1 and ask - bid <= 0.10) else None
-            p_blend = blend_prob(model, p_stat, p_mkt, zmom) if tau > AVG else None
-            p_final = p_blend if p_blend is not None else p_stat
-
-            # header
             a, b, cc, d = st.columns(4)
             a.metric(f"{asset} ({src})", f"${price:,.2f}", f"index-adjusted {offset:+.2f}")
             b.metric("Kalshi target", f"${K:,.2f}", f"{S - K:+.2f} vs target")
@@ -669,9 +754,7 @@ def app():
                      None if p_blend is not None else "blend unavailable, using stat")
             st.progress(min(max(p_final, 0.0), 1.0))
 
-            # edge after fees
-            sig_txt = "No edge after fees — no trade."
-            side = None
+            sig_txt, side = "No edge after fees — no trade.", None
             if p_mkt is not None:
                 ya, na = ask, 1 - bid
                 e_yes = p_final - ya - fee_per_contract(ya, contracts)
@@ -685,26 +768,7 @@ def app():
                     sig_txt = f"PAPER SIGNAL: buy {side} (edge {best*100:.1f}¢ after fees)"
             (st.success if side else st.info)(sig_txt)
 
-            # logging
-            con = db()
-            last = aux.get("last_log", 0)
-            if now - last >= 5:
-                con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
-                aux["last_log"] = now
-            elapsed = now - mk["open"]
-            if 60 <= elapsed <= 120:
-                con.execute("INSERT OR IGNORE INTO openings VALUES (?,?,?,?,?,?)",
-                            (mk["ticker"], asset, int(now), p_stat, p_mkt, p_blend))
-            if side:
-                pr = ask if side == "YES" else 1 - bid
-                prob = p_final if side == "YES" else 1 - p_final
-                con.execute("INSERT OR IGNORE INTO paper VALUES (?,?,?,?,?,?,?,?)",
-                            (mk["ticker"], asset, int(now), side, pr, fee_per_contract(pr, contracts), prob,
-                             prob - pr - fee_per_contract(pr, contracts)))
-            con.commit()
-            op = con.execute("SELECT p_stat, p_mkt, p_blend FROM openings WHERE ticker=?", (mk["ticker"],)).fetchone()
-            con.close()
+            op = stt.get("opening")
             if op:
                 txt = f"Locked opening forecast (minute 1): stat {op[0]:.1%}"
                 if op[1] is not None:
@@ -713,9 +777,8 @@ def app():
                     txt += f" · V7 blend {op[2]:.1%}"
                 st.caption(txt)
 
-            # chart of this contract
-            pts = [(datetime.fromtimestamp(t, timezone.utc), p + offset) for t, p in buf if t >= mk["open"]]
-            if pts:
+            pts = [(datetime.fromtimestamp(t, timezone.utc), p + offset) for t, p in stt["buf"] if t >= stt["open"]]
+            if len(pts) > 1:
                 xs, ys = zip(*pts)
                 fig = go.Figure(go.Scatter(x=xs, y=ys, mode="lines", name="Index-adjusted price",
                                            line=dict(color="orange", width=2)))
@@ -723,10 +786,13 @@ def app():
                 lo, hi = min(min(ys), K), max(max(ys), K)
                 pad = max((hi - lo) * 0.25, K * 0.0002)
                 fig.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10),
-                                  yaxis=dict(range=[lo - pad, hi + pad]), title="This contract (since dashboard opened)")
+                                  yaxis=dict(range=[lo - pad, hi + pad]), title="This contract")
                 st.plotly_chart(fig, use_container_width=True)
-            st.caption(f"{mk['ticker']} · updated {datetime.now(timezone.utc):%H:%M:%S} UTC · "
-                       "Exchange price is adjusted toward Kalshi's index using recent settlements.")
+            age = time.time() - stt["t"]
+            st.caption(f"{stt['ticker']} · data {age:.0f}s old · "
+                       "exchange price adjusted toward Kalshi's index using recent settlements.")
+            if stt.get("error"):
+                st.caption(f"Last background error: {stt['error']}")
             show_status()
 
         live()
