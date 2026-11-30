@@ -52,7 +52,8 @@ TAKER_RATE = 0.07     # Kalshi general taker fee: ceil(0.07 * C * P * (1-P)) to 
 VOL_HALFLIFE = 30     # minutes, EWMA volatility
 BASIS_HALFLIFE = 4    # contracts, EWMA of BRTI-minus-Coinbase gap
 TRAIN_DAYS = 14       # history used by automatic training
-KIND_NAMES = {"blend": "Blend (stat model + Kalshi price + momentum)",
+KIND_NAMES = {"kalshi": "Kalshi's own price (it scored most accurate)",
+              "blend": "Blend (stat model + Kalshi price + momentum)",
               "logit_all": "All features (logistic regression)",
               "gbm": "All features (gradient boosting)"}
 RETRAIN_HOURS = 24    # retrain automatically once the model is this old
@@ -548,24 +549,24 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
     for kind in ("blend", "logit_all", "gbm"):
         f = fit_blend(itr) if kind == "blend" else make(kind).fit(feat_matrix(itr), itr["y"])
         val[kind] = logloss(pred(kind, f, iva), iva["y"])
-    chosen = min(("blend", "logit_all", "gbm"), key=lambda k: val[k])
+    chosen = min(("kalshi", "blend", "logit_all", "gbm"), key=lambda k: val[k])
 
     lr = fit_blend(tr)
     model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
-             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}}
+             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 2}
     fitted = {"blend": lr}
     for kind in ("logit_all", "gbm"):
         fitted[kind] = make(kind).fit(feat_matrix(tr), tr["y"])
     te["p_blend"] = pred("blend", lr, te)
     te["p_all"] = pred("logit_all", fitted["logit_all"], te)
     te["p_gbm"] = pred("gbm", fitted["gbm"], te)
-    te["p_best"] = te[{"blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]]
-    model["_pipe"] = None if chosen == "blend" else fitted[chosen]
+    te["p_best"] = te[{"kalshi": "mid", "blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]]
+    model["_pipe"] = fitted.get(chosen) if chosen in ("logit_all", "gbm") else None
 
     # 3) Score on unseen later data
     names = {"mid": "Kalshi price", "p_stat": "Statistical model", "p_blend": "Blend (3 inputs)",
              "p_all": "All features (logistic)", "p_gbm": "All features (gradient boosting)"}
-    chosen_col = {"blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]
+    chosen_col = {"kalshi": "mid", "blend": "p_blend", "logit_all": "p_all", "gbm": "p_gbm"}[chosen]
     scores = pd.DataFrame([{
         "Model": names[c] + ("  ← IN USE" if c == chosen_col else ""),
         "Brier (lower=better)": brier(te[c], te["y"]),
@@ -623,7 +624,7 @@ def load_model(asset, with_pipe=False):
             m = json.load(f)
     except (OSError, ValueError):
         return None
-    if with_pipe and m.get("kind", "blend") != "blend":
+    if with_pipe and m.get("kind", "blend") in ("logit_all", "gbm"):
         try:
             import pickle
             with open(model_path(asset) + ".pkl", "rb") as f:
@@ -637,7 +638,9 @@ def predict_final(model, p_stat, p_mkt, feats):
     """Probability of UP from the model the backtest picked (falls back to the 3-input blend)."""
     if not model or p_mkt is None or not np.isfinite(p_mkt):
         return None
-    if model.get("kind", "blend") != "blend" and model.get("_pipe") is not None:
+    if model.get("kind") == "kalshi":
+        return float(p_mkt)
+    if model.get("kind", "blend") in ("logit_all", "gbm") and model.get("_pipe") is not None:
         row = pd.DataFrame([{**feats, "p_stat": p_stat, "mid": p_mkt}])
         return float(model["_pipe"].predict_proba(feat_matrix(row))[0, 1])
     return blend_prob(model, p_stat, p_mkt, feats.get("zmom5", 0.0))
@@ -751,7 +754,8 @@ class Poller:
         if meta and meta.get("trained_at"):
             try:
                 age = now - pd.Timestamp(meta["trained_at"]).timestamp()
-                stale = age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta or "kind" not in meta
+                stale = (age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta
+                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 2)
             except Exception:  # noqa: BLE001
                 stale = True
         if (meta is None or stale) and not self.training and now - aux.get("train_try", 0) > 600:
@@ -919,8 +923,8 @@ def app():
             st.info("No trained blend yet. Go to the **Backtest** tab and train first. "
                     "Until then, only the statistical model and the Kalshi price are shown.")
         elif not model.get("validated"):
-            st.warning("The trained blend did **not** beat Kalshi's price by a statistically clear margin "
-                       "in the backtest. Signals are shown for research only.")
+            st.caption("Backtest: no model clearly beats Kalshi's own price, so the app uses whichever "
+                       "scored most accurate on recent unseen data (see Backtest tab).")
         else:
             st.success("The blend beat Kalshi's price in the backtest (95% CI above zero). "
                        "Keep paper trading to confirm it live.")
