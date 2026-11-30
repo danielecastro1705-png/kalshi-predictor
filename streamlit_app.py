@@ -990,7 +990,8 @@ class Poller:
                 note("Kalshi settlements", False, e)
             aux["model"] = load_model(asset, with_pipe=True)
             aux["t"] = now
-        if gh_token() and now - aux.get("bk", now - BACKUP_EVERY + 120) > BACKUP_EVERY:
+        aux.setdefault("bk", now - BACKUP_EVERY + 120)       # first backup ~2 min after start
+        if gh_token() and now - aux["bk"] > BACKUP_EVERY:
             import threading
             aux["bk"] = now
             threading.Thread(target=backup_all, args=(asset,), daemon=True).start()
