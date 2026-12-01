@@ -479,6 +479,7 @@ def db():
             p REAL);
         CREATE TABLE IF NOT EXISTS finals2 (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER, minute INTEGER,
             p REAL, called INTEGER, thr REAL);
+        CREATE INDEX IF NOT EXISTS books_tt ON books (ticker, ts);
         CREATE TABLE IF NOT EXISTS xprices (ts INTEGER, asset TEXT, cb REAL, kr REAL, bs REAL, gm REAL,
             med REAL);
         CREATE TABLE IF NOT EXISTS practice (ticker TEXT, asset TEXT, minute INTEGER, ts INTEGER, p REAL,
@@ -1047,6 +1048,21 @@ def report_card(asset, stake=10.0):
     return f
 
 
+def money(x):
+    """Dollar text that Streamlit won't read as math: +$4.10 / −$36.04."""
+    return ("−" if x < 0 else "+") + "\\$" + f"{abs(x):,.2f}"
+
+
+def report_card_cached(asset, ttl=60):
+    c = _SHARED.__dict__.setdefault("rc_cache", {})
+    hit = c.get(asset)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    rc = report_card(asset)
+    c[asset] = (time.time(), rc)
+    return rc
+
+
 def _card_rows(g, stake=10.0):
     g2 = g[g["price"].notna()]
     return {"Calls": len(g), "Right": f"{g['right'].mean():.0%}" if len(g) else "–",
@@ -1459,6 +1475,32 @@ def app():
     st.sidebar.caption("Saving data across restarts: " + ("**on** (GitHub backup every 15 min)" if gh_token()
                        else "**off**. Add a GITHUB_TOKEN in Manage app → Settings → Secrets."))
     st.sidebar.caption("V7 only predicts. It never places orders.")
+    # ---- past final calls, always visible ----
+    try:
+        sb = report_card_cached(asset)
+    except Exception:  # noqa: BLE001
+        sb = pd.DataFrame()
+    st.sidebar.markdown(f"### Past {asset} final calls")
+    if len(sb):
+        mc = sb[sb["called"] == 1]
+        st.sidebar.markdown(
+            f"**{int(mc['right'].sum())}/{len(mc)} right ({mc['right'].mean() if len(mc) else 0:.0%})** · "
+            f"\\$10/call: **{money(mc['pnl'].sum())}** · {int((sb['called'] == 0).sum())} skipped")
+        lines = []
+        for _, r in sb.iloc[::-1].head(30).iterrows():
+            t = pd.Timestamp(r["ts"], unit="s", tz="UTC").tz_convert("America/Denver").strftime("%a %-I:%M %p")
+            side = "UP" if r["up"] else "DOWN"
+            if r["called"] == 1:
+                pnl = f" · {money(r['pnl'])}" if np.isfinite(r["pnl"]) else ""
+                lines.append(f"{'✅' if r['right'] else '❌'} {t} · **{side} {r['conf']:.0%}**{pnl}")
+            else:
+                lines.append(f"<span style='opacity:.55'>⏭️ {t} · skipped ({side} {r['conf']:.0%}, "
+                             f"{'would have been right' if r['right'] else 'would have missed'})</span>")
+        st.sidebar.markdown("  \n".join(lines), unsafe_allow_html=True)
+        st.sidebar.caption("Last 30 windows. Updates a few minutes after each window closes.")
+    else:
+        st.sidebar.caption("No graded calls yet. Each window's result appears a few minutes after it closes "
+                           "(about 4 per hour). New apps also skip calls until their first training finishes.")
 
 
     def show_status():
@@ -1747,7 +1789,7 @@ def app():
     with tab_perf:
         st.subheader("Final-call report card")
         try:
-            rc = report_card(asset)
+            rc = report_card_cached(asset)
         except Exception as e:  # noqa: BLE001
             rc = pd.DataFrame()
             st.caption(f"Report card unavailable: {e}")
@@ -1756,8 +1798,8 @@ def app():
             st.markdown(
                 f"**Calls made: {int(cd['right'].sum())}/{len(cd)} right "
                 f"({cd['right'].mean() if len(cd) else 0:.0%})** · skipped {len(sk)} "
-                f"(those were right {sk['right'].mean() if len(sk) else 0:.0%}) · if you'd bet $10 on every call, "
-                f"after fees: **${cd['pnl'].sum():+.2f}** on ${10 * cd['price'].notna().sum():.0f}")
+                f"(those were right {sk['right'].mean() if len(sk) else 0:.0%}) · if you'd bet \\$10 on every call, "
+                f"after fees: **{money(cd['pnl'].sum())}** on \\${10 * cd['price'].notna().sum():.0f}")
             st.caption("Price = what the contract cost on Kalshi's live order book at lock time. To profit, calls "
                        "must be right MORE often than the price (a 90¢ call must win over 90% of the time).")
             buckets = pd.cut(cd["conf"], [0.5, 0.7, 0.8, 0.9, 0.95, 1.0001],
