@@ -1,0 +1,64 @@
+# Kalshi weather PAPER trader. Never places orders; reads public data only.
+# - every 20 min: live step (probabilities, paper bets, settlement) -> branch weather-data
+# - daily 13:41 UTC (after settlements) + manual: extend history, re-run backtest, refit model
+name: weather
+
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+    - cron: "41 13 * * *"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "live | history"
+        default: "history"
+      since:
+        description: "history start date"
+        default: "2026-05-01"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weather
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install pandas numpy requests
+      - name: Get data branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "weather-bot"
+          git config --global user.email "weather-bot@users.noreply.github.com"
+          URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code "$URL" refs/heads/weather-data >/dev/null; then
+            git clone --depth 1 --branch weather-data "$URL" wdata
+          else
+            mkdir wdata && cd wdata && git init -b weather-data && git remote add origin "$URL"
+          fi
+      - name: History + backtest + refit
+        if: github.event_name == 'workflow_dispatch' && inputs.job == 'history' || github.event.schedule == '41 13 * * *'
+        run: |
+          python -m weather.history --data wdata --since "${{ inputs.since || '2026-05-01' }}"
+          python -m weather.backtest --data wdata
+      - name: Live step
+        if: github.event_name == 'workflow_dispatch' && inputs.job == 'live' || github.event.schedule == '7,27,47 * * * *'
+        run: python -m weather.live --data wdata
+      - name: Save to weather-data branch
+        if: always()
+        run: |
+          cd wdata
+          git add -A
+          git commit -q -m "weather data $(date -u +%FT%TZ)" || exit 0
+          for i in 1 2 3; do git push -q origin weather-data && exit 0; git pull -q --rebase origin weather-data || true; sleep 5; done
+          exit 1
