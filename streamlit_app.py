@@ -35,8 +35,16 @@ from scipy.stats import norm
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
 ASSETS = {
-    "BTC": {"series": "KXBTC15M", "product": "BTC-USD", "kraken": "XBTUSD", "bitstamp": "btcusd"},
+    "BTC": {"series": "KXBTC15M", "product": "BTC-USD", "kraken": "XBTUSD", "bitstamp": "btcusd",
+            "gemini": "btcusd", "kfut": "PF_XBTUSD", "deribit": "BTC"},
+    "ETH": {"series": "KXETH15M", "product": "ETH-USD", "kraken": "ETHUSD", "bitstamp": "ethusd",
+            "gemini": "ethusd", "kfut": "PF_ETHUSD", "deribit": "ETH"},
 }
+# One coin per app, so BTC and ETH never share memory, data or backups. The ETH app's entry file
+# (eth_app.py) sets APP_ASSET=ETH; everything else defaults to BTC.
+APP_ASSET = os.environ.get("APP_ASSET", "BTC").upper()
+if APP_ASSET not in ASSETS:
+    APP_ASSET = "BTC"
 KRAKEN = "https://api.kraken.com/0/public"
 BITSTAMP = "https://www.bitstamp.net/api/v2"
 # Streamlit re-executes this file on every rerun; keep shared objects in one persistent place.
@@ -273,14 +281,14 @@ def coinbase_candles(product, start_ts, end_ts, progress=None):
 DERIBIT = "https://www.deribit.com/api/v2/public"
 
 
-def deribit_perp_candles(start_ts, end_ts):
+def deribit_perp_candles(start_ts, end_ts, cur="BTC"):
     """BTC perpetual futures 1-minute candles from Deribit (index = candle end time)."""
     start_ts, end_ts = int(start_ts), int(end_ts)
     frames, t, step = [], start_ts, 12 * 3600
     while t < end_ts:
         e = min(t + step, end_ts)
         j = get_json(f"{DERIBIT}/get_tradingview_chart_data", {
-            "instrument_name": "BTC-PERPETUAL", "resolution": "1",
+            "instrument_name": f"{cur}-PERPETUAL", "resolution": "1",
             "start_timestamp": t * 1000, "end_timestamp": e * 1000}, tries=3, timeout=10).get("result", {})
         if j.get("ticks"):
             frames.append(pd.DataFrame({"end": (np.asarray(j["ticks"]) // 1000 + 60).astype(int),
@@ -295,13 +303,13 @@ def deribit_perp_candles(start_ts, end_ts):
 KRAKEN_FUT = "https://futures.kraken.com/api/charts/v1"
 
 
-def kraken_futures_candles(start_ts, end_ts):
+def kraken_futures_candles(start_ts, end_ts, symbol="PF_XBTUSD"):
     """BTC perpetual futures (Kraken Futures PF_XBTUSD) 1-minute trade candles, index = candle end time."""
     start_ts, end_ts = int(start_ts), int(end_ts)
     rows, t, step = [], start_ts, 12 * 3600
     while t < end_ts:
         e = min(t + step, end_ts)
-        j = get_json(f"{KRAKEN_FUT}/trade/PF_XBTUSD/1m", {"from": t, "to": e}, tries=2, timeout=10)
+        j = get_json(f"{KRAKEN_FUT}/trade/{symbol}/1m", {"from": t, "to": e}, tries=2, timeout=10)
         for c in j.get("candles", []):
             ts = int(c["time"])
             ts = ts // 1000 if ts > 10**12 else ts
@@ -314,14 +322,14 @@ def kraken_futures_candles(start_ts, end_ts):
             .set_index("end").sort_index().astype(float))
 
 
-def deribit_dvol(start_ts, end_ts):
+def deribit_dvol(start_ts, end_ts, cur="BTC"):
     """DVOL: Deribit's 30-day implied volatility index for BTC (annualized %), 1-minute closes."""
     start_ts, end_ts = int(start_ts), int(end_ts)
     rows, t, step = [], start_ts, 900 * 60
     while t < end_ts:
         e = min(t + step, end_ts)
         j = get_json(f"{DERIBIT}/get_volatility_index_data", {
-            "currency": "BTC", "resolution": "60", "start_timestamp": t * 1000,
+            "currency": cur, "resolution": "60", "start_timestamp": t * 1000,
             "end_timestamp": e * 1000}, tries=3, timeout=10).get("result", {})
         rows += j.get("data", [])
         t = e
@@ -339,9 +347,10 @@ def extra_sources(asset, start_ts, end_ts):
     blocked = _SHARED.__dict__.setdefault("blocked", {})     # source -> retry-after time (403s etc.)
     labels = {"kfut": "Kraken Futures", "perp": "Deribit futures", "dvol": "Deribit DVOL",
               "bstamp": "Bitstamp candles"}
-    for name, fn in (("kfut", lambda: kraken_futures_candles(start_ts, end_ts)),
-                     ("perp", lambda: deribit_perp_candles(start_ts, end_ts)),
-                     ("dvol", lambda: deribit_dvol(start_ts, end_ts)),
+    A = ASSETS[asset]
+    for name, fn in (("kfut", lambda: kraken_futures_candles(start_ts, end_ts, A["kfut"])),
+                     ("perp", lambda: deribit_perp_candles(start_ts, end_ts, A["deribit"])),
+                     ("dvol", lambda: deribit_dvol(start_ts, end_ts, A["deribit"])),
                      ("bstamp", lambda: _bitstamp_candles(ASSETS[asset]["bitstamp"], start_ts, end_ts))):
         if name == "perp" and "kfut" in out:
             continue                                  # one futures source is enough
@@ -470,6 +479,8 @@ def db():
             p REAL);
         CREATE TABLE IF NOT EXISTS finals2 (ticker TEXT PRIMARY KEY, asset TEXT, ts INTEGER, minute INTEGER,
             p REAL, called INTEGER, thr REAL);
+        CREATE TABLE IF NOT EXISTS xprices (ts INTEGER, asset TEXT, cb REAL, kr REAL, bs REAL, gm REAL,
+            med REAL);
         CREATE TABLE IF NOT EXISTS practice (ticker TEXT, asset TEXT, minute INTEGER, ts INTEGER, p REAL,
             PRIMARY KEY (ticker, minute));
     """)
@@ -970,6 +981,80 @@ def backfill_results(series):
 # ----------------------------------------------------------------------------------------------
 # Background poller: fetches and logs continuously so the page only has to draw
 # ----------------------------------------------------------------------------------------------
+GEMINI = "https://api.gemini.com/v1"
+
+
+def exchange_mids(asset):
+    """Bid/ask midpoints from the exchanges behind CF Benchmarks' settlement index (the ones with free
+    public APIs). Logged every 5s to build a copy of the index Kalshi settles on."""
+    a = ASSETS[asset]
+
+    def cb():
+        j = get_json(f"{COINBASE}/products/{a['product']}/ticker", tries=1, timeout=3)
+        return (fnum(j["bid"]) + fnum(j["ask"])) / 2
+
+    def kr():
+        j = next(iter(get_json(f"{KRAKEN}/Ticker", {"pair": a["kraken"]}, tries=1, timeout=3)["result"].values()))
+        return (fnum(j["a"][0]) + fnum(j["b"][0])) / 2
+
+    def bs():
+        j = get_json(f"{BITSTAMP}/ticker/{a['bitstamp']}/", tries=1, timeout=3)
+        return (fnum(j["bid"]) + fnum(j["ask"])) / 2
+
+    def gm():
+        j = get_json(f"{GEMINI}/pubticker/{a['gemini']}", tries=1, timeout=3)
+        return (fnum(j["bid"]) + fnum(j["ask"])) / 2
+
+    out = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(f) for f in (cb, kr, bs, gm)]
+        for f in futs:
+            try:
+                v = f.result(timeout=4)
+                out.append(v if np.isfinite(v) and v > 0 else np.nan)
+            except Exception:  # noqa: BLE001
+                out.append(np.nan)
+    good = [v for v in out if np.isfinite(v)]
+    return out + [float(np.median(good)) if good else np.nan]
+
+
+def report_card(asset, stake=10.0):
+    """Every graded final call with the real order-book price at lock time and $-per-bet P&L after fees."""
+    con = db()
+    f = pd.read_sql_query(
+        "SELECT f.ticker, f.ts, f.p, f.called, r.y FROM finals2 f JOIN results r ON f.ticker=r.ticker "
+        "WHERE f.asset=? AND r.y>=0 ORDER BY f.ts", con, params=(asset,))
+    b = pd.read_sql_query(
+        "SELECT b.ticker, b.ts AS bts, b.yb, b.nb FROM books b JOIN finals2 f ON b.ticker=f.ticker "
+        "AND b.ts BETWEEN f.ts-15 AND f.ts+15 WHERE f.asset=?", con, params=(asset,))
+    con.close()
+    if f.empty:
+        return f
+    f["up"] = f["p"] >= 0.5
+    f["conf"] = np.maximum(f["p"], 1 - f["p"])
+    f["right"] = f["up"] == (f["y"] == 1)
+    cost = []
+    for _, r in f.iterrows():
+        g = b[(b["ticker"] == r["ticker"])].dropna(subset=["yb", "nb"])
+        if len(g):
+            x = g.iloc[(g["bts"] - r["ts"]).abs().argmin()]
+            cost.append(1 - x["nb"] if r["up"] else 1 - x["yb"])
+        else:
+            cost.append(np.nan)
+    f["price"] = cost
+    f["fee"] = [math.ceil(7 * p * (1 - p) - 1e-9) / 100 if np.isfinite(p) else np.nan for p in f["price"]]
+    f["pnl"] = np.where(f["right"], 1 - f["price"] - f["fee"], -f["price"] - f["fee"]) / f["price"] * stake
+    return f
+
+
+def _card_rows(g, stake=10.0):
+    g2 = g[g["price"].notna()]
+    return {"Calls": len(g), "Right": f"{g['right'].mean():.0%}" if len(g) else "–",
+            "Avg confidence": f"{g['conf'].mean():.0%}" if len(g) else "–",
+            "Avg price": f"{g2['price'].mean():.2f}" if len(g2) else "–",
+            f"P&L at ${stake:.0f}/call": f"{g2['pnl'].sum():+.2f}" if len(g2) else "–"}
+
+
 class Poller:
     def __init__(self, asset):
         import threading
@@ -981,6 +1066,23 @@ class Poller:
         self.training = False
         self.buf, self.aux = [], {}
         threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._xloop, daemon=True).start()
+
+    def _xloop(self):
+        """Separate thread so slow exchanges never delay the live call."""
+        while True:
+            t0 = time.time()
+            try:
+                vals = exchange_mids(self.asset)
+                con = db()
+                con.execute("INSERT INTO xprices VALUES (?,?,?,?,?,?,?)", (int(t0), self.asset, *vals))
+                con.commit()
+                con.close()
+                n = sum(np.isfinite(v) for v in vals[:4])
+                note("Index-copy prices", n >= 2, f"{n}/4 exchanges (Coinbase, Kraken, Bitstamp, Gemini)")
+            except Exception as e:  # noqa: BLE001
+                note("Index-copy prices", False, e)
+            time.sleep(max(1.0, 5 - (time.time() - t0)))
 
     def snapshot(self):
         with self.lock:
@@ -1205,6 +1307,7 @@ GH_REPO = "danielecastro1705-png/kalshi-predictor"
 GH_BRANCH = "data"
 BACKUP_EVERY = 900          # seconds
 KEEP_SNAPSHOT_DAYS = 21
+BACKUP_DIR = "backup" if APP_ASSET == "BTC" else f"backup/{APP_ASSET.lower()}"   # BTC path unchanged
 
 
 def gh_token():
@@ -1230,7 +1333,7 @@ def gh_ensure_branch():
 
 def gh_put(name, data):
     import base64
-    path = f"contents/backup/{name}"
+    path = f"contents/{BACKUP_DIR}/{name}"
     r = _gh("GET", path, params={"ref": GH_BRANCH})
     body = {"message": f"backup {name}", "content": base64.b64encode(data).decode(), "branch": GH_BRANCH}
     if r.status_code == 200:
@@ -1240,7 +1343,7 @@ def gh_put(name, data):
 
 
 def gh_get(name):
-    r = _gh("GET", f"contents/backup/{name}", params={"ref": GH_BRANCH},
+    r = _gh("GET", f"contents/{BACKUP_DIR}/{name}", params={"ref": GH_BRANCH},
             headers={"Accept": "application/vnd.github.raw"})
     return r.content if r.status_code == 200 else None
 
@@ -1252,7 +1355,9 @@ def backup_all(asset="BTC"):
     try:
         gh_ensure_branch()
         con = db()
-        con.execute("DELETE FROM snapshots WHERE ts < ?", (int(time.time() - KEEP_SNAPSHOT_DAYS * 86400),))
+        cutoff = int(time.time() - KEEP_SNAPSHOT_DAYS * 86400)
+        for tbl in ("snapshots", "books", "xprices"):
+            con.execute(f"DELETE FROM {tbl} WHERE ts < ?", (cutoff,))
         con.commit()
         tmp = DB_PATH + ".bak"
         dst = sqlite3.connect(tmp)
@@ -1313,10 +1418,9 @@ def app():
     import plotly.graph_objects as go
     import streamlit as st
 
-    st.set_page_config(page_title="Kalshi Predictor V7", layout="wide")
-    st.title("Kalshi 15-Minute Predictor — V7")
-
-    asset = "BTC"
+    asset = APP_ASSET
+    st.set_page_config(page_title=f"Kalshi {asset} Predictor", layout="wide")
+    st.title(f"Kalshi 15-Minute Predictor — {asset}")
     try:
         _SHARED.token = st.secrets.get("GITHUB_TOKEN") or _SHARED.__dict__.get("token")
     except Exception:  # noqa: BLE001
@@ -1641,6 +1745,41 @@ def app():
 
     # ---------------- Live track record ----------------
     with tab_perf:
+        st.subheader("Final-call report card")
+        try:
+            rc = report_card(asset)
+        except Exception as e:  # noqa: BLE001
+            rc = pd.DataFrame()
+            st.caption(f"Report card unavailable: {e}")
+        if len(rc):
+            cd, sk = rc[rc["called"] == 1], rc[rc["called"] == 0]
+            st.markdown(
+                f"**Calls made: {int(cd['right'].sum())}/{len(cd)} right "
+                f"({cd['right'].mean() if len(cd) else 0:.0%})** · skipped {len(sk)} "
+                f"(those were right {sk['right'].mean() if len(sk) else 0:.0%}) · if you'd bet $10 on every call, "
+                f"after fees: **${cd['pnl'].sum():+.2f}** on ${10 * cd['price'].notna().sum():.0f}")
+            st.caption("Price = what the contract cost on Kalshi's live order book at lock time. To profit, calls "
+                       "must be right MORE often than the price (a 90¢ call must win over 90% of the time).")
+            buckets = pd.cut(cd["conf"], [0.5, 0.7, 0.8, 0.9, 0.95, 1.0001],
+                             labels=["50–70%", "70–80%", "80–90%", "90–95%", "95%+"])
+            st.markdown("**Is the stated confidence honest?** (calls made, by confidence)")
+            st.dataframe(pd.DataFrame([{"Confidence": str(k), **_card_rows(g)}
+                                       for k, g in cd.groupby(buckets, observed=True)]), hide_index=True)
+            st.markdown("**UP vs DOWN calls**")
+            st.dataframe(pd.DataFrame([{"Side": nm, **_card_rows(g)} for nm, g in
+                                       (("UP", cd[cd["up"]]), ("DOWN", cd[~cd["up"]]))]), hide_index=True)
+            show = rc.assign(time=pd.to_datetime(rc["ts"], unit="s", utc=True).dt.tz_convert("America/Denver")
+                             .dt.strftime("%a %-I:%M %p"),
+                             call=np.where(rc["up"], "UP", "DOWN") + " " + (rc["conf"] * 100).round().astype(int).astype(str)
+                             + "%" + np.where(rc["called"] == 1, "", " (skipped)"),
+                             result=np.where(rc["right"], "✅", "❌"))
+            with st.expander("Every final call"):
+                st.dataframe(show[["time", "call", "price", "result", "pnl"]].iloc[::-1]
+                             .rename(columns={"pnl": "$10 bet P&L"}), hide_index=True)
+        else:
+            st.caption("The report card fills in after the first graded final call.")
+        st.markdown("**Edge bets** (logged only when the model's odds beat the price by more than fees + your "
+                    "threshold; none will appear while the model in use is Kalshi's own price)")
         st.subheader("How V7 is doing on contracts it watched live")
         con = db()
         snaps = pd.read_sql_query(
