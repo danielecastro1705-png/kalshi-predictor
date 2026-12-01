@@ -51,7 +51,7 @@ AVG = 60              # settlement averaging window, seconds
 TAKER_RATE = 0.07     # Kalshi general taker fee: ceil(0.07 * C * P * (1-P)) to the cent
 VOL_HALFLIFE = 30     # minutes, EWMA volatility
 BASIS_HALFLIFE = 4    # contracts, EWMA of BRTI-minus-Coinbase gap
-TRAIN_DAYS = 14       # history used by automatic training
+TRAIN_DAYS = 60       # history used by automatic training (more windows = tighter confidence thresholds)
 KIND_NAMES = {"kalshi": "Kalshi's own price (it scored most accurate)",
               "blend": "Blend (stat model + Kalshi price + momentum)",
               "logit_all": "All features (logistic regression)",
@@ -776,7 +776,7 @@ def run_backtest(df, train_frac=0.7, threshold=0.03, contracts=10):
 
     lr = fit_blend(tr)
     model = {"k": k_best, "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
-             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 5, "k_iv": k_iv}
+             "kind": chosen, "val_logloss": {k: float(v) for k, v in val.items()}, "v": 6, "k_iv": k_iv, "train_days": TRAIN_DAYS}
     fitted = {"blend": lr}
     for kind in KINDS[1:]:
         fitted[kind] = fit(kind, tr)
@@ -1031,7 +1031,7 @@ class Poller:
             try:
                 age = now - pd.Timestamp(meta["trained_at"]).timestamp()
                 stale = (age > RETRAIN_HOURS * 3600 or "acc_by_minute" not in meta
-                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 5)
+                         or "kalshi" not in meta.get("val_logloss", {}) or meta.get("v", 0) < 6)
             except Exception:  # noqa: BLE001
                 stale = True
         if (meta is None or stale) and not self.training and now - aux.get("train_try", 0) > 600:
@@ -1104,6 +1104,20 @@ class Poller:
                 return math.log(price / cl.iloc[-n]) / (sigma * math.sqrt(n))
             return 0.0
         bid, ask = mk["yes_bid"], mk["yes_ask"]
+        # Kalshi's market-list price runs ~30s stale (tested 11-30: its next move is ~90% explained by
+        # the order book). Read the live order book every step and use its best bid/ask instead.
+        bk = None
+        try:
+            bk = kalshi_book(mk["ticker"])
+            yb_, nb_ = bk[0], bk[2]
+            if np.isfinite(yb_) and np.isfinite(nb_) and 0 < yb_ < 1 - nb_ < 1:
+                bid, ask = float(yb_), float(1 - nb_)
+                aux["px_src"] = "live order book"
+            else:
+                aux["px_src"] = "market list (order book empty)"
+        except Exception as e:  # noqa: BLE001
+            aux["px_src"] = "market list (order book failed)"
+            note("Kalshi order book", False, e)
         p_mkt = (bid + ask) / 2 if (0 < bid < ask < 1 and ask - bid <= 0.10) else None
         mids = aux.setdefault("mids", [])
         if p_mkt is not None:
@@ -1138,7 +1152,7 @@ class Poller:
                         (int(now), asset, mk["ticker"], tau, S, K, sigma, p_stat, p_mkt, p_blend, bid, ask))
             aux["last_log"] = now
             try:   # order book (buyers vs sellers): logged for training future versions
-                con.execute("INSERT INTO books VALUES (?,?,?,?,?,?,?,?,?)", (int(now), mk["ticker"], *kalshi_book(mk["ticker"])))
+                con.execute("INSERT INTO books VALUES (?,?,?,?,?,?,?,?,?)", (int(now), mk["ticker"], *(bk or kalshi_book(mk["ticker"]))))
                 note("Kalshi order book", True, "logging every 5s")
             except Exception as e:  # noqa: BLE001
                 note("Kalshi order book", False, e)
@@ -1178,7 +1192,7 @@ class Poller:
         self._set(ready=True, no_market=False, t=now, price=price, src=src, offset=offset, sigma=sigma,
                   strike=K, close=mk["close"], open=mk["open"], ticker=mk["ticker"], S=S,
                   p_stat=p_stat, p_mkt=p_mkt, p_blend=p_blend, p_final=p_final,
-                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, practice=prac, training=self.training,
+                  yes_bid=bid, yes_ask=ask, opening=op, final=fin, practice=prac, kpx=aux.get("px_src"), training=self.training,
                   kind=(model or {}).get("kind", "blend"))
 
 
@@ -1448,7 +1462,7 @@ def app():
                 st.caption("Practice calls (not used for the final call): " + " · ".join(bits) +
                            ("  ·  ⚠️ flipped — choppy window" if flip else "  ·  steady"))
             if stt.get("training"):
-                st.caption(f"Training on the last {TRAIN_DAYS} days of Kalshi results in the background (≈5–8 min)…")
+                st.caption(f"Training on the last {TRAIN_DAYS} days of Kalshi results in the background (≈20–30 min the first time, then a few minutes)…")
 
             a, b, cc = st.columns(3)
             a.metric(f"{asset} now", f"${price:,.2f}")
@@ -1509,7 +1523,8 @@ def app():
                 x.metric("Statistical model — UP", f"{p_stat:.1%}")
                 y_.metric("Kalshi price — UP", f"{p_mkt:.1%}" if p_mkt is not None else "n/a")
                 z.metric("V7 final — UP", f"{p_final:.1%}")
-                st.caption(f"Volatility {sigma:.4%}/min · price source {src} · index adjustment {offset:+.2f}")
+                st.caption(f"Volatility {sigma:.4%}/min · price source {src} · index adjustment {offset:+.2f} · "
+                           f"Kalshi price from {stt.get('kpx', '?')}")
                 if p_mkt is not None:
                     ya, na = ask, 1 - bid
                     e_yes = p_final - ya - fee_per_contract(ya, contracts)
