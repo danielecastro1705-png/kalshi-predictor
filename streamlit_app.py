@@ -1368,6 +1368,14 @@ def backup_all(asset="BTC"):
     import gzip
     if not gh_token():
         return
+    if not getattr(_SHARED, "restore_ok", False):
+        restore_all(asset)                        # never overwrite a backup we haven't restored from
+        if not getattr(_SHARED, "restore_ok", False):
+            note("GitHub backup", False, "skipped: restore hasn't succeeded yet")
+            return
+    if _db_is_thin(DB_PATH) and gh_get("v7_data.db.gz"):
+        note("GitHub backup", False, "skipped: local data looks empty, refusing to overwrite the backup")
+        return
     try:
         gh_ensure_branch()
         con = db()
@@ -1392,6 +1400,83 @@ def backup_all(asset="BTC"):
         note("GitHub backup", False, e)
 
 
+# Last good backups before the 12-01 wipe (git commits on the data branch). Merged back in once.
+RECOVER_REFS = {"BTC": "a16a2ed9ee44f3dad1ee938329f3e600f9312e4c",
+                "ETH": "8d305bd37c830e282c01aa339dd8682b31a39de8"}
+
+
+def _db_is_thin(path):
+    """True if a database has no graded history (a fresh file, not real data)."""
+    if not os.path.exists(path):
+        return True
+    try:
+        c = sqlite3.connect(path)
+        n = sum(c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("finals2", "results"))
+        c.close()
+        return n < 3
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def merge_db(src_path, dst_path):
+    """Copy rows from src into dst without duplicating: keyed tables use INSERT OR IGNORE; log tables
+    (snapshots, books, xprices) only take src rows older than dst's first row."""
+    dst = sqlite3.connect(dst_path, timeout=60)
+    dst.execute("ATTACH DATABASE ? AS old", (src_path,))
+    added = 0
+    for (tbl,) in dst.execute("SELECT name FROM old.sqlite_master WHERE type='table'").fetchall():
+        if not dst.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+            continue
+        cols = [r[1] for r in dst.execute(f"PRAGMA main.table_info({tbl})")]
+        ocols = [r[1] for r in dst.execute(f"PRAGMA old.table_info({tbl})")]
+        common = [c for c in cols if c in ocols]
+        if not common:
+            continue
+        cl = ",".join(common)
+        keyed = any(r[5] for r in dst.execute(f"PRAGMA main.table_info({tbl})"))
+        before = dst.total_changes
+        if keyed:
+            dst.execute(f"INSERT OR IGNORE INTO main.{tbl} ({cl}) SELECT {cl} FROM old.{tbl}")
+        elif "ts" in common:
+            dst.execute(f"INSERT INTO main.{tbl} ({cl}) SELECT {cl} FROM old.{tbl} WHERE ts < "
+                        f"COALESCE((SELECT MIN(ts) FROM main.{tbl}), 9e18)")
+        added += dst.total_changes - before
+    dst.commit()
+    dst.execute("DETACH DATABASE old")
+    dst.close()
+    return added
+
+
+def recover_once(asset):
+    import gzip
+    ref = RECOVER_REFS.get(asset)
+    if not ref or not gh_token():
+        return
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    done = con.execute("SELECT v FROM meta WHERE k=?", ("recovered_" + ref,)).fetchone()
+    con.close()
+    if done:
+        return
+    r = _gh("GET", f"contents/{BACKUP_DIR}/v7_data.db.gz", params={"ref": ref},
+            headers={"Accept": "application/vnd.github.raw"})
+    if r.status_code != 200:
+        note("History recovery", False, f"HTTP {r.status_code}")
+        return
+    tmp = DB_PATH + ".old"
+    with open(tmp, "wb") as f:
+        f.write(gzip.decompress(r.content))
+    n = merge_db(tmp, DB_PATH)
+    os.remove(tmp)
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("recovered_" + ref, str(n)))
+    con.commit()
+    con.close()
+    _SHARED.__dict__.get("rc_cache", {}).clear()
+    note("History recovery", True, f"merged {n} rows from the backup before the 12-01 wipe")
+
+
 def restore_all(asset="BTC"):
     """After a wipe: bring back the database (scorecard, history cache) and the trained model."""
     import gzip
@@ -1400,11 +1485,15 @@ def restore_all(asset="BTC"):
         return
     try:
         got = []
-        if not os.path.exists(DB_PATH):
+        if _db_is_thin(DB_PATH):
             d = gh_get("v7_data.db.gz")
             if d:
-                with open(DB_PATH, "wb") as f:
+                tmp = DB_PATH + ".restore"
+                with open(tmp, "wb") as f:
                     f.write(gzip.decompress(d))
+                if os.path.exists(DB_PATH):       # keep anything the fresh file already logged
+                    merge_db(DB_PATH, tmp)
+                os.replace(tmp, DB_PATH)
                 got.append("database")
         for path in (model_path(asset), model_path(asset) + ".pkl"):
             if not os.path.exists(path):
@@ -1413,6 +1502,11 @@ def restore_all(asset="BTC"):
                     with open(path, "wb") as f:
                         f.write(d)
                     got.append(os.path.basename(path))
+        try:
+            recover_once(asset)
+        except Exception as e:  # noqa: BLE001
+            note("History recovery", False, e)
+        _SHARED.restore_ok = True
         note("GitHub restore", True, ("restored " + ", ".join(got)) if got else "nothing to restore")
     except Exception as e:  # noqa: BLE001
         note("GitHub restore", False, e)
@@ -1441,6 +1535,7 @@ def app():
         _SHARED.token = st.secrets.get("GITHUB_TOKEN") or _SHARED.__dict__.get("token")
     except Exception:  # noqa: BLE001
         pass
+    get_poller(asset)   # restores the GitHub backup BEFORE anything else opens the database (12-01 bug)
     model = load_model(asset)
     series, product = ASSETS[asset]["series"], ASSETS[asset]["product"]
     acc = (model or {}).get("acc_by_minute", {})
