@@ -1133,7 +1133,7 @@ class Poller:
             res = run_backtest(build_dataset(mk, candles, kc, extras))
             save_model(self.asset, res["model"])
             self.aux["t"] = 0          # reload model on next step
-            backup_all(self.asset)
+            backup_all(self.asset, force=True)
             note("Auto-training", True, "done")
         except Exception as e:  # noqa: BLE001
             note("Auto-training", False, e)
@@ -1364,40 +1364,141 @@ def gh_get(name):
     return r.content if r.status_code == 200 else None
 
 
-def backup_all(asset="BTC"):
+CORE_TABLES = ("finals2", "results", "openings", "practice", "paper", "finals", "meta")   # small, precious
+LOG_TABLES = ("snapshots", "books", "xprices")                                          # big, by day
+CACHE_TABLES = ("kcandles", "kfetched")                                                 # re-downloadable
+LOG_EVERY = 7200            # upload today's log chunk every 2 h
+CACHE_EVERY = 86400         # candle cache at most daily
+
+
+def gh_list(sub):
+    """File names in BACKUP_DIR/sub on the data branch ([] if none)."""
+    r = _gh("GET", f"contents/{BACKUP_DIR}/{sub}", params={"ref": GH_BRANCH})
+    if r.status_code != 200:
+        return []
+    return [x["name"] for x in r.json() if x.get("type") == "file"]
+
+
+def _count(path, tbl="finals2"):
+    try:
+        c = sqlite3.connect(path)
+        n = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+        c.close()
+        return n
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _export(tables, where=None, params=()):
+    """Copy the given tables (optionally filtered by ts) into a new sqlite file; return gzipped bytes."""
     import gzip
+    tmp = DB_PATH + ".exp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    con.commit()
+    con.execute("ATTACH DATABASE ? AS x", (tmp,))
+    for t in tables:
+        sql = con.execute("SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()
+        if not sql:
+            continue
+        con.execute(sql[0].replace(f"CREATE TABLE {t}", f"CREATE TABLE x.{t}", 1)
+                    .replace(f"CREATE TABLE IF NOT EXISTS {t}", f"CREATE TABLE x.{t}", 1))
+        con.execute(f"INSERT INTO x.{t} SELECT * FROM main.{t}" + (f" WHERE {where}" if where else ""), params)
+    con.commit()
+    con.execute("DETACH DATABASE x")
+    con.close()
+    with open(tmp, "rb") as f:
+        data = gzip.compress(f.read(), 6, mtime=0)
+    os.remove(tmp)
+    return data
+
+
+def _day(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+def _put_if_changed(name, data):
+    import hashlib
+    h = hashlib.sha256(data).hexdigest()
+    sent = _SHARED.__dict__.setdefault("sent_hash", {})
+    if sent.get(name) == h:
+        return False
+    gh_put(name, data)
+    sent[name] = h
+    return True
+
+
+def backup_all(asset="BTC", force=False):
+    """Small results tables every call (~15 min); today's price logs every 2 h; candle cache daily;
+    model only when it changed. Git keeps every version, so whole-DB uploads would bloat the repo."""
+    import threading
     if not gh_token():
         return
-    if not getattr(_SHARED, "restore_ok", False):
-        restore_all(asset)                        # never overwrite a backup we haven't restored from
-        if not getattr(_SHARED, "restore_ok", False):
-            note("GitHub backup", False, "skipped: restore hasn't succeeded yet")
-            return
-    if _db_is_thin(DB_PATH) and gh_get("v7_data.db.gz"):
-        note("GitHub backup", False, "skipped: local data looks empty, refusing to overwrite the backup")
+    lock = _SHARED.__dict__.setdefault("bk_lock", threading.Lock())
+    if not lock.acquire(blocking=False):
         return
     try:
+        if not getattr(_SHARED, "restore_ok", False):
+            restore_all(asset)                    # never overwrite a backup we haven't restored from
+            if not getattr(_SHARED, "restore_ok", False):
+                note("GitHub backup", False, "skipped: restore hasn't succeeded yet")
+                return
+        n_local = _count(DB_PATH)
+        n_saved = getattr(_SHARED, "saved_n", 0)
+        if _db_is_thin(DB_PATH) or n_local < n_saved:
+            note("GitHub backup", False, f"skipped: local has {n_local} final calls but the backup has "
+                                         f"{n_saved}; refusing to overwrite it")
+            return
         gh_ensure_branch()
+        now = time.time()
         con = db()
-        cutoff = int(time.time() - KEEP_SNAPSHOT_DAYS * 86400)
-        for tbl in ("snapshots", "books", "xprices"):
+        cutoff = int(now - KEEP_SNAPSHOT_DAYS * 86400)
+        for tbl in LOG_TABLES:
             con.execute(f"DELETE FROM {tbl} WHERE ts < ?", (cutoff,))
         con.commit()
-        tmp = DB_PATH + ".bak"
-        dst = sqlite3.connect(tmp)
-        con.backup(dst)
-        dst.close()
         con.close()
-        with open(tmp, "rb") as f:
-            gh_put("v7_data.db.gz", gzip.compress(f.read(), 6))
-        os.remove(tmp)
+        done = []
+        if _put_if_changed("v7_core.db.gz", _export(CORE_TABLES)):
+            done.append("results")
+        _SHARED.saved_n = n_local
+        st_ = _SHARED.__dict__.setdefault("bk_times", {})
+        if force or now - st_.get("logs", 0) > LOG_EVERY:
+            today = _day(now)
+            days = [today]
+            if st_.get("logs_day") and st_["logs_day"] != today:
+                days.insert(0, st_["logs_day"])        # finish yesterday's file once after midnight
+            if "logs" not in st_:                      # first run: upload any past day GitHub doesn't have yet
+                have = set(gh_list("logs"))
+                con = db()
+                lo = con.execute("SELECT MIN(ts) FROM snapshots").fetchone()[0]
+                con.close()
+                if lo:
+                    t = int(lo)
+                    while _day(t) < today:
+                        if f"{_day(t)}.db.gz" not in have and _day(t) not in days:
+                            days.insert(0, _day(t))
+                        t += 86400
+            for d in days:
+                t0 = int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+                _put_if_changed(f"logs/{d}.db.gz", _export(LOG_TABLES, "ts >= ? AND ts < ?", (t0, t0 + 86400)))
+            st_["logs"], st_["logs_day"] = now, today
+            done.append("price logs")
+        if force or now - st_.get("cache", 0) > CACHE_EVERY:
+            if _put_if_changed("v7_cache.db.gz", _export(CACHE_TABLES)):
+                done.append("candle cache")
+            st_["cache"] = now
         for path in (model_path(asset), model_path(asset) + ".pkl"):
             if os.path.exists(path):
                 with open(path, "rb") as f:
-                    gh_put(os.path.basename(path), f.read())
-        note("GitHub backup", True, "saved")
+                    if _put_if_changed(os.path.basename(path), f.read()):
+                        done.append("model")
+        note("GitHub backup", True, "saved " + (", ".join(done) if done else "(no changes)"))
     except Exception as e:  # noqa: BLE001
         note("GitHub backup", False, e)
+    finally:
+        lock.release()
 
 
 # Last good backups before the 12-01 wipe (git commits on the data branch). Merged back in once.
@@ -1478,7 +1579,8 @@ def recover_once(asset):
 
 
 def restore_all(asset="BTC"):
-    """After a wipe: bring back the database (scorecard, history cache) and the trained model."""
+    """After a wipe: rebuild the database from the backup pieces (newest first) and bring back the model.
+    Order matters for merge_db: keyed tables keep the first copy, log tables only take older rows."""
     import gzip
     if not gh_token():
         note("GitHub backup", False, "off: add GITHUB_TOKEN in the app's Secrets to keep data after restarts")
@@ -1486,15 +1588,41 @@ def restore_all(asset="BTC"):
     try:
         got = []
         if _db_is_thin(DB_PATH):
-            d = gh_get("v7_data.db.gz")
-            if d:
-                tmp = DB_PATH + ".restore"
-                with open(tmp, "wb") as f:
+            tmp = DB_PATH + ".restore"
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            con = sqlite3.connect(tmp)
+            con.close()
+            if os.path.exists(DB_PATH):           # keep anything the fresh file already logged
+                _ensure_tables(tmp, DB_PATH)
+                merge_db(DB_PATH, tmp)
+            piece = DB_PATH + ".piece"
+
+            def take(name):
+                d = gh_get(name)
+                if not d:
+                    return False
+                with open(piece, "wb") as f:
                     f.write(gzip.decompress(d))
-                if os.path.exists(DB_PATH):       # keep anything the fresh file already logged
-                    merge_db(DB_PATH, tmp)
-                os.replace(tmp, DB_PATH)
-                got.append("database")
+                _ensure_tables(tmp, piece)
+                merge_db(piece, tmp)
+                os.remove(piece)
+                return True
+
+            if take("v7_core.db.gz"):
+                got.append("results")
+            days = sorted((n for n in gh_list("logs") if n.endswith(".db.gz")), reverse=True)
+            days = days[:KEEP_SNAPSHOT_DAYS + 1]
+            n_logs = sum(take(f"logs/{n}") for n in days)
+            if n_logs:
+                got.append(f"{n_logs} days of price logs")
+            if take("v7_cache.db.gz"):
+                got.append("candle cache")
+            if take("v7_data.db.gz"):             # old whole-DB backup (pre-12-02): fills anything older
+                got.append("older full backup")
+            os.replace(tmp, DB_PATH)
+            db().close()                          # recreate indexes / any missing tables
+        _SHARED.saved_n = _count(DB_PATH)
         for path in (model_path(asset), model_path(asset) + ".pkl"):
             if not os.path.exists(path):
                 d = gh_get(os.path.basename(path))
@@ -1510,6 +1638,18 @@ def restore_all(asset="BTC"):
         note("GitHub restore", True, ("restored " + ", ".join(got)) if got else "nothing to restore")
     except Exception as e:  # noqa: BLE001
         note("GitHub restore", False, e)
+
+
+def _ensure_tables(dst_path, src_path):
+    """Create in dst any table that exists in src (merge_db skips tables dst doesn't have)."""
+    dst = sqlite3.connect(dst_path)
+    dst.execute("ATTACH DATABASE ? AS s", (src_path,))
+    for name, sql in dst.execute("SELECT name, sql FROM s.sqlite_master WHERE type='table'").fetchall():
+        if not dst.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
+            dst.execute(sql)
+    dst.commit()
+    dst.execute("DETACH DATABASE s")
+    dst.close()
 
 
 def get_poller(asset):
