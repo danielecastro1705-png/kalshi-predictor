@@ -81,28 +81,37 @@ def build(data_dir, since):
             _merge(cp, pd.DataFrame(rows), ["ticker", "ts"])
         print(f"  candles {min(k + 400, len(jobs))}/{len(jobs)} jobs, +{len(rows)} rows", flush=True)
 
-    # station obs + model forecasts (re-pull the last few days to fill late data)
+    # station obs + model forecasts: each file tracks its own coverage per city (re-pull the last 2 days)
     op, fp = os.path.join(hd, "obs.csv"), os.path.join(hd, "fcst.csv")
-    o_start = start - timedelta(days=2)
+
+    def start_for(path, city):
+        if not os.path.exists(path):
+            return since
+        df = pd.read_csv(path, usecols=["city", "valid"])
+        v = pd.to_datetime(df[df.city == city].valid)
+        if v.empty or v.min().date() > since + timedelta(days=1):
+            return since
+        return max(since, v.max().date() - timedelta(days=2))
+
     obs_frames, fc_frames = [], []
     for city, c in CITIES.items():
-        d0 = o_start
-        while d0 <= today:
-            d1 = min(d0 + timedelta(days=60), today + timedelta(days=1))
-            try:
-                o = iem_obs(c["iem"], d0, d1)
-                o["city"] = city
-                obs_frames.append(o)
-            except Exception as ex:
-                print("obs fail", city, ex)
-            try:
-                f = model_forecasts(city, d0, min(d1, today))
-                f["city"] = city
-                fc_frames.append(f)
-            except Exception as ex:
-                print("fcst fail", city, ex)
-            d0 = d1 + timedelta(days=1)
-        print("obs/fcst", city)
+        for path, kind in ((op, "obs"), (fp, "fcst")):
+            d0 = start_for(path, city)
+            while d0 <= today:
+                d1 = min(d0 + timedelta(days=60), today + timedelta(days=1))
+                try:
+                    if kind == "obs":
+                        o = iem_obs(c["iem"], d0, d1)
+                        o["city"] = city
+                        obs_frames.append(o)
+                    else:
+                        f = model_forecasts(city, d0, min(d1, today))
+                        f["city"] = city
+                        fc_frames.append(f)
+                except Exception as ex:
+                    print(kind, "fail", city, ex, flush=True)
+                d0 = d1 + timedelta(days=1)
+        print("obs/fcst", city, flush=True)
     if obs_frames:
         o = pd.concat(obs_frames)
         o["valid"] = o.valid.dt.strftime("%Y-%m-%dT%H:%M:%SZ")

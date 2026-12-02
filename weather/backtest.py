@@ -87,7 +87,7 @@ def score(feat, st, tab, params):
             out.append(dict(city=r.city, date=r.date, h=r.h, ts=ts, ticker=m.ticker, lo=lo, hi=hi,
                             p=min(max(p, 0.0), 1.0), y=int(m.result == "yes"),
                             bid=q[0] if q else np.nan, ask=q[1] if q else np.nan))
-    df = pd.DataFrame(out)
+    df = pd.DataFrame(out, columns=["city", "date", "h", "ts", "ticker", "lo", "hi", "p", "y", "bid", "ask"])
     # market-implied probability: mids normalized within each event-hour (only if every bracket quoted)
     df["mid"] = (df.bid + df.ask) / 2
     g = df.groupby(["city", "date", "h"])
