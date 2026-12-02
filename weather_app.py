@@ -77,6 +77,10 @@ with tab_today:
                  f"{usd(latest['stake'])} per bet, once per bracket & side.")
         if latest.get("errors"):
             st.warning(" | ".join(latest["errors"]))
+        bt = jload("backtest/results.json") or {}
+        ci = (bt.get("test") or {}).get("pnl_per_bet_ci90")
+        if ci and ci[1] < 0:
+            st.error("Backtest verdict: no edge yet - model loses after fees on unseen days (see Backtest tab).")
         bets = cload("live/bets.csv")
         for v in latest["cities"]:
             with st.expander(f"{v['name']} - {v['date']} ({v['lst']} local std time)", expanded=True):
@@ -153,6 +157,13 @@ with tab_bt:
             lo, hi = t["pnl_per_bet_ci90"]
             st.caption(f"90% range for P&L per bet (resampling days): {usd(lo)} to {usd(hi)}. "
                        "If it straddles zero, the edge isn't proven.")
+            if hi < 0:
+                st.error("Verdict: NO EDGE. The model loses money after fees on days it never saw, and the market's "
+                         "own price predicts better at every hour. Treat live paper bets as a test, not a signal.")
+            elif lo > 0:
+                st.success("Verdict: positive after fees on unseen days (still confirm with live paper results).")
+            else:
+                st.warning("Verdict: not proven - results are within noise of zero.")
         if "logloss_model" in t:
             st.write(f"Log loss on test: model **{t['logloss_model']:.4f}** vs market **{t['logloss_market']:.4f}**")
         st.dataframe(pd.DataFrame(res["test_by_margin"]).T, use_container_width=True)
