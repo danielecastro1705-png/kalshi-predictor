@@ -3,6 +3,7 @@
 PAPER TRADING ONLY. Nothing in this package places orders; it only reads public data.
 """
 import math
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -37,9 +38,25 @@ DEFAULT_MARGIN = 0.05  # required edge (prob points) on top of fees
 FIRST_HOUR, LAST_HOUR = 7, 20  # LST hours when bets may be logged
 
 
+_RL = {"lock": threading.Lock(), "next": 0.0}
+KALSHI_RPS = 8.0  # stay well under Kalshi's public read limit
+
+
+def _throttle(url):
+    if "kalshi.com" not in url:
+        return
+    with _RL["lock"]:
+        now = time.time()
+        wait = _RL["next"] - now
+        _RL["next"] = max(now, _RL["next"]) + 1.0 / KALSHI_RPS
+    if wait > 0:
+        time.sleep(wait)
+
+
 def get_json(url, params=None, tries=5, timeout=30, pause=0.0):
     last = None
     for i in range(tries):
+        _throttle(url)
         try:
             r = requests.get(url, params=params, headers=UA, timeout=timeout)
             if r.status_code == 429 or r.status_code >= 500:

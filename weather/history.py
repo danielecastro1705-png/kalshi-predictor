@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 
 from .common import CITIES, lst_day_bounds
-from .data import iem_obs, market_candles, model_forecasts, pmap, settled_markets
+from .data import event_candles, iem_obs, market_candles, model_forecasts, pmap, settled_markets
 
 
 def event_day(ev):
@@ -35,7 +35,7 @@ def build(data_dir, since):
         old = pd.read_csv(sp)
         if len(old):
             start = max(since, pd.to_datetime(old.close_time).max().date() - timedelta(days=4))
-    print("settled markets since", start)
+    print("settled markets since", start, flush=True)
     frames = []
     for city, c in CITIES.items():
         df = settled_markets(c["series"], datetime(start.year, start.month, start.day, tzinfo=timezone.utc))
@@ -43,34 +43,43 @@ def build(data_dir, since):
             df["city"] = city
             df["date"] = df.event.map(lambda e: str(event_day(e)))
             frames.append(df)
-        print(city, len(df))
+        print(city, len(df), flush=True)
     settled = _merge(sp, pd.concat(frames) if frames else pd.DataFrame(), ["ticker"])
     settled = settled[pd.to_datetime(settled.date).dt.date >= since]
 
-    # candles for any market we don't have yet
+    # candles for any market we don't have yet: one call per event for recent (live-API) events,
+    # one call per market for archived ones. Saved after every batch so a timeout never loses work.
     cp = os.path.join(hd, "candles.csv")
     have = set(pd.read_csv(cp).ticker.unique()) if os.path.exists(cp) else set()
     todo = settled[~settled.ticker.isin(have)]
-    print("candles to fetch:", len(todo))
+    jobs = []
+    for (ev, src), g in todo.groupby(["event", "src"]):
+        r = g.iloc[0]
+        if src == "live":
+            jobs.append(("event", r.city, ev, r.date, None))
+        else:
+            jobs += [("market", r.city, ev, r.date, t) for t in g.ticker]
+    print(f"candle jobs: {len(jobs)} ({len(todo)} markets)", flush=True)
 
-    def one(r):
-        d = date.fromisoformat(r.date)
-        a, _ = lst_day_bounds(d, CITIES[r.city]["std_off"])
+    def one(job):
+        kind, city, ev, d, tk = job
+        a, _ = lst_day_bounds(date.fromisoformat(d), CITIES[city]["std_off"])
         s, e = int(a.timestamp()) + 4 * 3600, int(a.timestamp()) + 23 * 3600
         try:
-            return market_candles(CITIES[r.city]["series"], r.ticker, s, e, hist=(r.src == "hist"))
+            if kind == "event":
+                return event_candles(CITIES[city]["series"], ev, s, e)
+            return market_candles(CITIES[city]["series"], tk, s, e, hist=True)
         except Exception as ex:
-            print("candle fail", r.ticker, ex)
+            print("candle fail", ev, tk, ex, flush=True)
             return []
 
-    rows = []
-    for chunk_start in range(0, len(todo), 300):
-        chunk = list(todo.iloc[chunk_start:chunk_start + 300].itertuples())
-        for res in pmap(one, chunk, workers=5):
+    for k in range(0, len(jobs), 400):
+        rows = []
+        for res in pmap(one, jobs[k:k + 400], workers=4):
             rows += res
-        print("  candles", min(chunk_start + 300, len(todo)), "/", len(todo))
-    if rows:
-        _merge(cp, pd.DataFrame(rows), ["ticker", "ts"])
+        if rows:
+            _merge(cp, pd.DataFrame(rows), ["ticker", "ts"])
+        print(f"  candles {min(k + 400, len(jobs))}/{len(jobs)} jobs, +{len(rows)} rows", flush=True)
 
     # station obs + model forecasts (re-pull the last few days to fill late data)
     op, fp = os.path.join(hd, "obs.csv"), os.path.join(hd, "fcst.csv")

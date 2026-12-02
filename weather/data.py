@@ -16,7 +16,7 @@ def _paged(url, params, key="markets", max_pages=200):
         p = dict(params)
         if cursor:
             p["cursor"] = cursor
-        j = get_json(url, p, pause=0.08) or {}
+        j = get_json(url, p) or {}
         out += j.get(key, [])
         cursor = j.get("cursor")
         if not cursor or not j.get(key):
@@ -55,11 +55,23 @@ def market_candles(series, ticker, start_ts, end_ts, hist=False):
         url = f"{KALSHI}/historical/markets/{ticker}/candlesticks"
     else:
         url = f"{KALSHI}/series/{series}/markets/{ticker}/candlesticks"
-    j = get_json(url, {"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60}, pause=0.05) or {}
+    j = get_json(url, {"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60}) or {}
     rows = []
     for c in j.get("candlesticks", []):
         rows.append(dict(ticker=ticker, ts=int(c["end_period_ts"]), bid=candle_px(c, "yes_bid"),
                          ask=candle_px(c, "yes_ask")))
+    return rows
+
+
+def event_candles(series, event, start_ts, end_ts):
+    """All brackets of one event in one call (live API only, i.e. events settled after the archive cutoff)."""
+    j = get_json(f"{KALSHI}/series/{series}/events/{event}/candlesticks",
+                 {"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60}) or {}
+    rows = []
+    for t, cs in zip(j.get("market_tickers", []), j.get("market_candlesticks", [])):
+        for c in cs or []:
+            rows.append(dict(ticker=t, ts=int(c["end_period_ts"]), bid=candle_px(c, "yes_bid"),
+                             ask=candle_px(c, "yes_ask")))
     return rows
 
 
