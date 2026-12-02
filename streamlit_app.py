@@ -1184,7 +1184,8 @@ class Poller:
                 note("Kalshi settlements", False, e)
             aux["model"] = load_model(asset, with_pipe=True)
             aux["t"] = now
-        aux.setdefault("bk", now - BACKUP_EVERY + 120)       # first backup ~2 min after start
+        # first backup ~2 min after start (ETH ~9 min) so the two apps never commit to the data branch together
+        aux.setdefault("bk", now - BACKUP_EVERY + (120 if asset == "BTC" else 540))
         if gh_token() and now - aux["bk"] > BACKUP_EVERY:
             import threading
             aux["bk"] = now
@@ -1348,14 +1349,23 @@ def gh_ensure_branch():
 
 
 def gh_put(name, data):
+    """Create/update one file on the data branch. BTC and ETH share the branch, so a commit can race the
+    other app's (HTTP 409/422): re-read the file's sha and retry."""
     import base64
+    import random
     path = f"contents/{BACKUP_DIR}/{name}"
-    r = _gh("GET", path, params={"ref": GH_BRANCH})
-    body = {"message": f"backup {name}", "content": base64.b64encode(data).decode(), "branch": GH_BRANCH}
-    if r.status_code == 200:
-        body["sha"] = r.json()["sha"]
-    r = _gh("PUT", path, json=body)
-    r.raise_for_status()
+    content = base64.b64encode(data).decode()
+    for attempt in range(6):
+        r = _gh("GET", path, params={"ref": GH_BRANCH})
+        body = {"message": f"backup {name}", "content": content, "branch": GH_BRANCH}
+        if r.status_code == 200:
+            body["sha"] = r.json()["sha"]
+        r = _gh("PUT", path, json=body)
+        if r.status_code in (409, 422) and attempt < 5:
+            time.sleep(2 + random.random() * 4 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return
 
 
 def gh_get(name):
