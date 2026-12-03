@@ -1,5 +1,5 @@
 {
- "updated_utc": "2026-12-02T23:56:40+00:00",
+ "updated_utc": "2026-12-03T02:19:51+00:00",
  "margin": 0.15,
  "stake": 10.0,
  "model_fit_days": [
@@ -11,13 +11,13 @@
    "city": "NYC",
    "name": "New York (Central Park)",
    "date": "2026-12-02",
-   "lst": "18:56",
-   "h": 18.94,
+   "lst": "21:19",
+   "h": 21.33,
    "obs_max": 49.0,
-   "temp_now": 47.0,
+   "temp_now": 46.0,
    "fc_day_max": 48.3,
-   "fc_rest_max": 42.0,
-   "fc_err_now": 7.4,
+   "fc_rest_max": 40.3,
+   "fc_err_now": 6.4,
    "models": {
     "ecmwf_ifs025": 46.6,
     "gem_seamless": 50.2,
@@ -25,36 +25,34 @@
     "icon_seamless": 48.5,
     "ncep_nbm_conus": 48.2
    },
-   "nws_high": 47.0,
+   "nws_high": null,
    "nws_high_tomorrow": 54.0,
    "dist": {
-    "47": 0.0044,
-    "48": 0.0132,
-    "49": 0.3624,
-    "50": 0.5133,
-    "51": 0.0817,
-    "52": 0.024
+    "47": 0.0045,
+    "48": 0.0134,
+    "49": 0.3719,
+    "50": 0.5202,
+    "51": 0.071,
+    "52": 0.0189
    },
    "tomorrow": {
     "date": "2026-12-03",
-    "fc_max": 53.5,
+    "fc_max": 53.7,
     "dist": {
-     "44": 0.0022,
-     "45": 0.0046,
-     "46": 0.0027,
-     "47": 0.0023,
-     "48": 0.007,
-     "49": 0.016,
-     "50": 0.0352,
-     "51": 0.0744,
-     "52": 0.136,
-     "53": 0.1966,
-     "54": 0.2108,
-     "55": 0.16,
-     "56": 0.0897,
-     "57": 0.0402,
-     "58": 0.0153,
-     "59": 0.0059
+     "45": 0.0043,
+     "46": 0.0034,
+     "48": 0.0058,
+     "49": 0.0143,
+     "50": 0.0309,
+     "51": 0.0655,
+     "52": 0.1241,
+     "53": 0.1884,
+     "54": 0.2133,
+     "55": 0.1721,
+     "56": 0.1007,
+     "57": 0.0468,
+     "58": 0.0185,
+     "59": 0.0072
     }
    },
    "event": "KXHIGHNY-26DEC02",
@@ -64,65 +62,65 @@
      "label": "47\u00b0 or below",
      "lo": null,
      "hi": 47,
-     "p": 0.0044,
+     "p": 0.0045,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "7926.07",
-     "edge_yes": -0.0063
+     "volume": "8224.38",
+     "edge_yes": -0.0062
     },
     {
      "ticker": "KXHIGHNY-26DEC02-B48.5",
      "label": "48\u00b0 to 49\u00b0",
      "lo": 48,
      "hi": 49,
-     "p": 0.3755,
+     "p": 0.3854,
      "yes_ask": null,
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "51702.97",
-     "edge_no": 0.6138
+     "volume": "52496.53",
+     "edge_no": 0.6039
     },
     {
      "ticker": "KXHIGHNY-26DEC02-B50.5",
      "label": "50\u00b0 to 51\u00b0",
      "lo": 50,
      "hi": 51,
-     "p": 0.595,
+     "p": 0.5913,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "61334.59",
-     "edge_yes": 0.5843
+     "volume": "70884.35",
+     "edge_yes": 0.5806
     },
     {
      "ticker": "KXHIGHNY-26DEC02-B52.5",
      "label": "52\u00b0 to 53\u00b0",
      "lo": 52,
      "hi": 53,
-     "p": 0.0249,
+     "p": 0.0189,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "17578.08",
-     "edge_yes": 0.0142
+     "edge_yes": 0.0082
     },
     {
      "ticker": "KXHIGHNY-26DEC02-B54.5",
      "label": "54\u00b0 to 55\u00b0",
      "lo": 54,
      "hi": 55,
-     "p": 0.0002,
+     "p": 0.0,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "4367.05",
-     "edge_yes": -0.0105
+     "edge_yes": -0.0107
     },
     {
      "ticker": "KXHIGHNY-26DEC02-T55",
@@ -134,7 +132,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "1341.65",
+     "volume": "1435.16",
      "edge_yes": -0.0107
     }
    ]
@@ -143,13 +141,13 @@
    "city": "CHI",
    "name": "Chicago (Midway)",
    "date": "2026-12-02",
-   "lst": "17:56",
-   "h": 17.94,
+   "lst": "20:19",
+   "h": 20.33,
    "obs_max": 56.0,
-   "temp_now": 53.0,
+   "temp_now": 50.0,
    "fc_day_max": 52.3,
-   "fc_rest_max": 47.1,
-   "fc_err_now": 7.3,
+   "fc_rest_max": 45.9,
+   "fc_err_now": 4.3,
    "models": {
     "ecmwf_ifs025": 52.4,
     "gem_seamless": 53.3,
@@ -157,7 +155,7 @@
     "icon_seamless": 52.0,
     "ncep_nbm_conus": 54.1
    },
-   "nws_high": 50.0,
+   "nws_high": null,
    "nws_high_tomorrow": 57.0,
    "dist": {
     "55": 0.0046,
@@ -168,23 +166,22 @@
    },
    "tomorrow": {
     "date": "2026-12-03",
-    "fc_max": 56.0,
+    "fc_max": 56.3,
     "dist": {
-     "49": 0.0046,
-     "50": 0.0032,
-     "51": 0.0022,
-     "52": 0.0072,
-     "53": 0.0172,
-     "54": 0.0392,
-     "55": 0.0871,
-     "56": 0.1578,
-     "57": 0.2175,
-     "58": 0.2105,
-     "59": 0.1405,
-     "60": 0.0703,
-     "61": 0.0276,
-     "62": 0.01,
-     "63": 0.0028
+     "49": 0.0045,
+     "50": 0.0047,
+     "52": 0.0052,
+     "53": 0.0136,
+     "54": 0.0297,
+     "55": 0.0665,
+     "56": 0.1315,
+     "57": 0.2024,
+     "58": 0.2223,
+     "59": 0.1682,
+     "60": 0.0913,
+     "61": 0.0391,
+     "62": 0.0143,
+     "63": 0.005
     }
    },
    "event": "KXHIGHCHI-26DEC02",
@@ -199,7 +196,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "7236.85",
+     "volume": "8224.85",
      "edge_yes": -0.0107
     },
     {
@@ -212,7 +209,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "10967.63",
+     "volume": "11221.66",
      "edge_yes": -0.0107
     },
     {
@@ -225,7 +222,7 @@
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "8958.71",
+     "volume": "9294.05",
      "edge_no": 0.5415
     },
     {
@@ -238,7 +235,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "6526.10",
+     "volume": "6685.61",
      "edge_yes": 0.5227
     },
     {
@@ -273,12 +270,12 @@
    "city": "MIA",
    "name": "Miami (MIA airport)",
    "date": "2026-12-02",
-   "lst": "18:56",
-   "h": 18.94,
+   "lst": "21:19",
+   "h": 21.33,
    "obs_max": 84.0,
    "temp_now": 80.0,
    "fc_day_max": 81.8,
-   "fc_rest_max": 77.4,
+   "fc_rest_max": 76.7,
    "fc_err_now": 3.7,
    "models": {
     "ecmwf_ifs025": 81.6,
@@ -287,7 +284,7 @@
     "icon_seamless": 81.8,
     "ncep_nbm_conus": 83.4
    },
-   "nws_high": 81.0,
+   "nws_high": null,
    "nws_high_tomorrow": 84.0,
    "dist": {
     "84": 0.3854,
@@ -299,21 +296,21 @@
     "date": "2026-12-03",
     "fc_max": 83.3,
     "dist": {
-     "77": 0.0024,
-     "78": 0.0044,
-     "79": 0.0026,
-     "80": 0.0033,
-     "81": 0.0094,
-     "82": 0.0218,
-     "83": 0.0506,
-     "84": 0.1089,
-     "85": 0.184,
+     "77": 0.0025,
+     "78": 0.0045,
+     "79": 0.0024,
+     "80": 0.0034,
+     "81": 0.0097,
+     "82": 0.0226,
+     "83": 0.0524,
+     "84": 0.1116,
+     "85": 0.1866,
      "86": 0.2256,
-     "87": 0.1919,
-     "88": 0.1151,
-     "89": 0.0524,
-     "90": 0.0197,
-     "91": 0.0066
+     "87": 0.1894,
+     "88": 0.1123,
+     "89": 0.0506,
+     "90": 0.0188,
+     "91": 0.0063
     }
    },
    "event": "KXHIGHMIA-26DEC02",
@@ -328,7 +325,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "3557.44",
+     "volume": "3590.44",
      "edge_yes": -0.0107
     },
     {
@@ -341,7 +338,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "5095.34",
+     "volume": "5254.85",
      "edge_yes": -0.0107
     },
     {
@@ -354,7 +351,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "32842.15",
+     "volume": "33008.15",
      "edge_yes": -0.0106
     },
     {
@@ -367,7 +364,7 @@
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "9256.68",
+     "volume": "9640.27",
      "edge_no": 0.1235
     },
     {
@@ -402,13 +399,13 @@
    "city": "AUS",
    "name": "Austin (Bergstrom)",
    "date": "2026-12-02",
-   "lst": "17:56",
-   "h": 17.94,
+   "lst": "20:19",
+   "h": 20.33,
    "obs_max": 77.0,
-   "temp_now": 75.0,
+   "temp_now": 69.0,
    "fc_day_max": 76.2,
-   "fc_rest_max": 71.3,
-   "fc_err_now": 8.6,
+   "fc_rest_max": 67.2,
+   "fc_err_now": 2.6,
    "models": {
     "ecmwf_ifs025": 74.9,
     "gem_seamless": 78.3,
@@ -416,33 +413,33 @@
     "icon_seamless": 75.6,
     "ncep_nbm_conus": 77.3
    },
-   "nws_high": 74.0,
+   "nws_high": null,
    "nws_high_tomorrow": 77.0,
    "dist": {
-    "77": 0.3585,
-    "78": 0.525,
-    "79": 0.0934,
-    "80": 0.0222
+    "77": 0.3632,
+    "78": 0.5292,
+    "79": 0.0886,
+    "80": 0.0188
    },
    "tomorrow": {
     "date": "2026-12-03",
     "fc_max": 77.3,
     "dist": {
      "70": 0.0043,
-     "71": 0.0036,
-     "73": 0.0037,
-     "74": 0.0104,
-     "75": 0.0186,
-     "76": 0.0383,
-     "77": 0.0786,
-     "78": 0.1353,
-     "79": 0.1865,
-     "80": 0.1987,
-     "81": 0.1547,
-     "82": 0.0921,
-     "83": 0.0446,
-     "84": 0.0185,
-     "85": 0.0079
+     "71": 0.0035,
+     "73": 0.0038,
+     "74": 0.0105,
+     "75": 0.019,
+     "76": 0.0388,
+     "77": 0.0795,
+     "78": 0.1365,
+     "79": 0.1872,
+     "80": 0.1985,
+     "81": 0.1534,
+     "82": 0.0909,
+     "83": 0.0439,
+     "84": 0.0183,
+     "85": 0.0078
     }
    },
    "event": "KXHIGHAUS-26DEC02",
@@ -478,39 +475,39 @@
      "label": "77\u00b0 to 78\u00b0",
      "lo": 77,
      "hi": 78,
-     "p": 0.8835,
+     "p": 0.8924,
      "yes_ask": null,
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "5446.21",
-     "edge_no": 0.1058
+     "volume": "5554.25",
+     "edge_no": 0.0969
     },
     {
      "ticker": "KXHIGHAUS-26DEC02-B79.5",
      "label": "79\u00b0 to 80\u00b0",
      "lo": 79,
      "hi": 80,
-     "p": 0.1156,
+     "p": 0.1074,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "7971.83",
-     "edge_yes": 0.1049
+     "edge_yes": 0.0967
     },
     {
      "ticker": "KXHIGHAUS-26DEC02-B81.5",
      "label": "81\u00b0 to 82\u00b0",
      "lo": 81,
      "hi": 82,
-     "p": 0.0007,
+     "p": 0.0,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "2700.95",
-     "edge_yes": -0.01
+     "edge_yes": -0.0107
     },
     {
      "ticker": "KXHIGHAUS-26DEC02-T82",
@@ -531,13 +528,13 @@
    "city": "DEN",
    "name": "Denver (DEN airport)",
    "date": "2026-12-02",
-   "lst": "16:56",
-   "h": 16.94,
+   "lst": "19:19",
+   "h": 19.33,
    "obs_max": 54.0,
-   "temp_now": 49.0,
+   "temp_now": 46.0,
    "fc_day_max": 52.8,
-   "fc_rest_max": 45.9,
-   "fc_err_now": 9.4,
+   "fc_rest_max": 42.2,
+   "fc_err_now": 6.4,
    "models": {
     "ecmwf_ifs025": 53.7,
     "gem_seamless": 57.3,
@@ -545,7 +542,7 @@
     "icon_seamless": 47.4,
     "ncep_nbm_conus": 53.8
    },
-   "nws_high": 52.0,
+   "nws_high": 46.0,
    "nws_high_tomorrow": 40.0,
    "dist": {
     "54": 0.301,
@@ -578,7 +575,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "10558.37",
+     "volume": "13737.99",
      "edge_yes": -0.0106
     },
     {
@@ -591,7 +588,7 @@
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "6971.66",
+     "volume": "7093.03",
      "edge_no": 0.1858
     },
     {
@@ -604,7 +601,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "5305.67",
+     "volume": "5399.18",
      "edge_yes": 0.1856
     },
     {
@@ -639,13 +636,13 @@
    "city": "LAX",
    "name": "Los Angeles (LAX)",
    "date": "2026-12-02",
-   "lst": "15:56",
-   "h": 15.94,
+   "lst": "18:19",
+   "h": 18.33,
    "obs_max": 69.0,
-   "temp_now": 68.0,
+   "temp_now": 66.0,
    "fc_day_max": 67.3,
-   "fc_rest_max": 65.5,
-   "fc_err_now": 12.2,
+   "fc_rest_max": 59.7,
+   "fc_err_now": 10.2,
    "models": {
     "ecmwf_ifs025": 67.4,
     "gem_seamless": 64.9,
@@ -653,13 +650,13 @@
     "icon_seamless": 71.0,
     "ncep_nbm_conus": 68.1
    },
-   "nws_high": 67.0,
+   "nws_high": 64.0,
    "nws_high_tomorrow": 67.0,
    "dist": {
-    "69": 0.3504,
-    "70": 0.4884,
-    "71": 0.1256,
-    "72": 0.0346
+    "69": 0.3559,
+    "70": 0.4914,
+    "71": 0.1202,
+    "72": 0.0323
    },
    "event": "KXHIGHLAX-26DEC02",
    "markets": [
@@ -673,7 +670,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "15034.94",
+     "volume": "15221.97",
      "edge_yes": -0.0107
     },
     {
@@ -686,7 +683,7 @@
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "34566.77",
+     "volume": "36467.95",
      "edge_yes": -0.0106
     },
     {
@@ -694,39 +691,39 @@
      "label": "69\u00b0 to 70\u00b0",
      "lo": 69,
      "hi": 70,
-     "p": 0.8388,
+     "p": 0.8473,
      "yes_ask": null,
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "15543.01",
-     "edge_no": 0.1505
+     "volume": "15966.59",
+     "edge_no": 0.142
     },
     {
      "ticker": "KXHIGHLAX-26DEC02-B71.5",
      "label": "71\u00b0 to 72\u00b0",
      "lo": 71,
      "hi": 72,
-     "p": 0.1603,
+     "p": 0.1525,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "24207.26",
-     "edge_yes": 0.1496
+     "volume": "24674.85",
+     "edge_yes": 0.1418
     },
     {
      "ticker": "KXHIGHLAX-26DEC02-B73.5",
      "label": "73\u00b0 to 74\u00b0",
      "lo": 73,
      "hi": 74,
-     "p": 0.0008,
+     "p": 0.0,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "6932.17",
-     "edge_yes": -0.0099
+     "edge_yes": -0.0107
     },
     {
      "ticker": "KXHIGHLAX-26DEC02-T74",
@@ -747,13 +744,13 @@
    "city": "PHL",
    "name": "Philadelphia (PHL airport)",
    "date": "2026-12-02",
-   "lst": "18:56",
-   "h": 18.94,
+   "lst": "21:19",
+   "h": 21.33,
    "obs_max": 51.0,
-   "temp_now": 47.0,
+   "temp_now": 43.0,
    "fc_day_max": 50.4,
-   "fc_rest_max": 41.9,
-   "fc_err_now": 9.6,
+   "fc_rest_max": 38.0,
+   "fc_err_now": 5.6,
    "models": {
     "ecmwf_ifs025": 50.6,
     "gem_seamless": 51.3,
@@ -761,33 +758,33 @@
     "icon_seamless": 49.9,
     "ncep_nbm_conus": 50.8
    },
-   "nws_high": 47.0,
+   "nws_high": null,
    "nws_high_tomorrow": 57.0,
    "dist": {
-    "51": 0.3806,
-    "52": 0.5314,
-    "53": 0.0633,
-    "54": 0.0242
+    "51": 0.3854,
+    "52": 0.5337,
+    "53": 0.0575,
+    "54": 0.0233
    },
    "tomorrow": {
     "date": "2026-12-03",
     "fc_max": 55.7,
     "dist": {
-     "49": 0.0022,
+     "49": 0.0021,
      "50": 0.0047,
-     "51": 0.0026,
-     "53": 0.006,
-     "54": 0.0141,
-     "55": 0.0309,
-     "56": 0.0653,
-     "57": 0.1236,
-     "58": 0.1875,
-     "59": 0.2123,
-     "60": 0.1714,
-     "61": 0.1012,
-     "62": 0.0478,
-     "63": 0.0191,
-     "64": 0.0079
+     "51": 0.0028,
+     "53": 0.0058,
+     "54": 0.0138,
+     "55": 0.0299,
+     "56": 0.0634,
+     "57": 0.1211,
+     "58": 0.1854,
+     "59": 0.2126,
+     "60": 0.174,
+     "61": 0.1038,
+     "62": 0.0494,
+     "63": 0.0197,
+     "64": 0.0082
     }
    },
    "event": "KXHIGHPHIL-26DEC02",
@@ -823,39 +820,39 @@
      "label": "51\u00b0 to 52\u00b0",
      "lo": 51,
      "hi": 52,
-     "p": 0.9121,
+     "p": 0.9191,
      "yes_ask": null,
      "yes_bid": 0.99,
      "yes_fill": null,
      "no_fill": 0.01,
-     "volume": "4183.82",
-     "edge_no": 0.0772
+     "volume": "4256.27",
+     "edge_no": 0.0702
     },
     {
      "ticker": "KXHIGHPHIL-26DEC02-B53.5",
      "label": "53\u00b0 to 54\u00b0",
      "lo": 53,
      "hi": 54,
-     "p": 0.0875,
+     "p": 0.0808,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
-     "volume": "5612.18",
-     "edge_yes": 0.0768
+     "volume": "5613.18",
+     "edge_yes": 0.0701
     },
     {
      "ticker": "KXHIGHPHIL-26DEC02-B55.5",
      "label": "55\u00b0 to 56\u00b0",
      "lo": 55,
      "hi": 56,
-     "p": 0.0003,
+     "p": 0.0,
      "yes_ask": 0.01,
      "yes_bid": null,
      "yes_fill": 0.01,
      "no_fill": null,
      "volume": "774.92",
-     "edge_yes": -0.0104
+     "edge_yes": -0.0107
     },
     {
      "ticker": "KXHIGHPHIL-26DEC02-T56",
