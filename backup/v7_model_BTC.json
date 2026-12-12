@@ -1,31 +1,31 @@
 {
   "k": 0.95,
   "coef": [
-    0.20695343448288356,
-    0.7893073028147801,
-    0.015565900633738625
+    0.19449601740969882,
+    0.7993338182401882,
+    0.010746091772394922
   ],
-  "intercept": -0.06875223850562522,
+  "intercept": -0.06957392015482679,
   "kind": "kalshi",
   "val_logloss": {
-    "kalshi": 0.4289182551476504,
-    "blend": 0.4267815110013269,
-    "logit_all": 0.4271030183233372,
-    "gbm": 0.4310166718999703,
-    "logit_candle": 0.42739927337584593,
-    "late_blend": 0.4265294163984813,
-    "late_logit": 0.4285813738945972
+    "kalshi": 0.43221172937868224,
+    "blend": 0.43050706373987296,
+    "logit_all": 0.43026040976852903,
+    "gbm": 0.43031296695539917,
+    "logit_candle": 0.43044904793377664,
+    "late_blend": 0.430625004283842,
+    "late_logit": 0.43186187921178937
   },
   "v": 6,
-  "k_iv": 0.95,
+  "k_iv": null,
   "train_days": 60,
   "late_coef": [
-    0.2996652746684871,
-    0.7010729352534407,
-    0.03423341264333575
+    0.2799916515640567,
+    0.7103353427771979,
+    0.03666324317938709
   ],
-  "late_intercept": -0.08641479471360047,
-  "trained_at": "2026-12-11T09:59:41+00:00",
+  "late_intercept": -0.08178581888320557,
+  "trained_at": "2026-12-12T10:03:23+00:00",
   "train_windows": 3981,
   "test_windows": 1707,
   "brier_gain": 0.0,
@@ -36,104 +36,104 @@
   "threshold": 0.03,
   "validated": false,
   "acc_by_minute": {
-    "1": 0.5969537199765671,
-    "2": 0.6291739894551845,
-    "3": 0.6467486818980668,
-    "4": 0.6690099589923842,
-    "5": 0.6924428822495606,
-    "6": 0.7006444053895724,
+    "1": 0.5916813122437024,
+    "2": 0.6303456356180434,
+    "3": 0.6461628588166374,
+    "4": 0.6725248974809608,
+    "5": 0.6947861745752782,
+    "6": 0.7018160515524312,
     "7": 0.7445811364967779,
-    "8": 0.7586408904510837,
-    "9": 0.7896895137668424,
-    "10": 0.80199179847686,
-    "11": 0.8271821909783246,
-    "12": 0.8681577398469688,
-    "13": 0.8972257250945775,
-    "14": 0.928714859437751
+    "8": 0.7621558289396603,
+    "9": 0.7926186291739895,
+    "10": 0.804920913884007,
+    "11": 0.827768014059754,
+    "12": 0.8688235294117647,
+    "13": 0.8966603654694392,
+    "14": 0.9327398615232443
   },
   "kalshi_acc_by_minute": {
-    "1": 0.5969537199765671,
-    "2": 0.6291739894551845,
-    "3": 0.6467486818980668,
-    "4": 0.6690099589923842,
-    "5": 0.6924428822495606,
-    "6": 0.7006444053895724,
+    "1": 0.5916813122437024,
+    "2": 0.6303456356180434,
+    "3": 0.6461628588166374,
+    "4": 0.6725248974809608,
+    "5": 0.6947861745752782,
+    "6": 0.7018160515524312,
     "7": 0.7445811364967779,
-    "8": 0.7586408904510837,
-    "9": 0.7896895137668424,
-    "10": 0.80199179847686,
-    "11": 0.8271821909783246,
-    "12": 0.8681577398469688,
-    "13": 0.8972257250945775,
-    "14": 0.928714859437751
+    "8": 0.7621558289396603,
+    "9": 0.7926186291739895,
+    "10": 0.804920913884007,
+    "11": 0.827768014059754,
+    "12": 0.8688235294117647,
+    "13": 0.8966603654694392,
+    "14": 0.9327398615232443
   },
   "scores": [
     {
       "Model": "Kalshi price  \u2190 IN USE",
-      "Brier (lower=better)": 0.16222379778168097,
-      "Log loss (lower=better)": 0.48028955112814437,
-      "Accuracy": 0.7474629195940672,
-      "Accuracy at min 8\u20139": 0.7741652021089631,
-      "Log loss at min 8\u20139": 0.4662706437510964
+      "Brier (lower=better)": 0.16155944146262188,
+      "Log loss (lower=better)": 0.4787129849883858,
+      "Accuracy": 0.7486890574214518,
+      "Accuracy at min 8\u20139": 0.7773872290568249,
+      "Log loss at min 8\u20139": 0.46183252388327106
     },
     {
       "Model": "Statistical model",
-      "Brier (lower=better)": 0.16363063523585153,
-      "Log loss (lower=better)": 0.48631676201735163,
-      "Accuracy": 0.7491976754271836,
-      "Accuracy at min 8\u20139": 0.7756297598125366,
-      "Log loss at min 8\u20139": 0.471196091016027
+      "Brier (lower=better)": 0.1628700363148664,
+      "Log loss (lower=better)": 0.4843234649016643,
+      "Accuracy": 0.75068255687974,
+      "Accuracy at min 8\u20139": 0.7782659636789689,
+      "Log loss at min 8\u20139": 0.4652560142960882
     },
     {
       "Model": "Blend (3 inputs)",
-      "Brier (lower=better)": 0.1623749183663293,
-      "Log loss (lower=better)": 0.4808372093770636,
-      "Accuracy": 0.7466389105733368,
-      "Accuracy at min 8\u20139": 0.7694786174575279,
-      "Log loss at min 8\u20139": 0.46669917535985556
+      "Brier (lower=better)": 0.16167607711716592,
+      "Log loss (lower=better)": 0.47912303123414607,
+      "Accuracy": 0.7477789815817985,
+      "Accuracy at min 8\u20139": 0.7721148213239601,
+      "Log loss at min 8\u20139": 0.46189555690035394
     },
     {
       "Model": "All features (logistic)",
-      "Brier (lower=better)": 0.16225171782825373,
-      "Log loss (lower=better)": 0.48042429375692774,
-      "Accuracy": 0.7468123861566485,
-      "Accuracy at min 8\u20139": 0.768306971294669,
-      "Log loss at min 8\u20139": 0.4661824026159756
+      "Brier (lower=better)": 0.1615974530801345,
+      "Log loss (lower=better)": 0.47884064533877707,
+      "Accuracy": 0.7480823401950163,
+      "Accuracy at min 8\u20139": 0.7712360867018161,
+      "Log loss at min 8\u20139": 0.4614159249801752
     },
     {
       "Model": "All features (gradient boosting)",
-      "Brier (lower=better)": 0.16473559093206894,
-      "Log loss (lower=better)": 0.4867422434571993,
-      "Accuracy": 0.7433428744904155,
-      "Accuracy at min 8\u20139": 0.7706502636203867,
-      "Log loss at min 8\u20139": 0.47517266795910795
+      "Brier (lower=better)": 0.16279590872661973,
+      "Log loss (lower=better)": 0.4821016742763155,
+      "Accuracy": 0.7466522210184182,
+      "Accuracy at min 8\u20139": 0.7721148213239601,
+      "Log loss at min 8\u20139": 0.46677620202299447
     },
     {
       "Model": "All features + candle patterns",
-      "Brier (lower=better)": 0.16219595585159277,
-      "Log loss (lower=better)": 0.4803419436939998,
-      "Accuracy": 0.7464654349900252,
-      "Accuracy at min 8\u20139": 0.768306971294669,
-      "Log loss at min 8\u20139": 0.46627597312500557
+      "Brier (lower=better)": 0.1615566140059744,
+      "Log loss (lower=better)": 0.47877451284228933,
+      "Accuracy": 0.7468255687973998,
+      "Accuracy at min 8\u20139": 0.7724077328646749,
+      "Log loss at min 8\u20139": 0.4614643581262521
     },
     {
       "Model": "Minute 7\u201310 specialist (blend)",
-      "Brier (lower=better)": 0.16234310953636708,
-      "Log loss (lower=better)": 0.48048866837737264,
-      "Accuracy": 0.7465088038858531,
-      "Accuracy at min 8\u20139": 0.7688927943760984,
-      "Log loss at min 8\u20139": 0.46714555394141477
+      "Brier (lower=better)": 0.16162507720832606,
+      "Log loss (lower=better)": 0.4787370280830221,
+      "Accuracy": 0.7479956663055255,
+      "Accuracy at min 8\u20139": 0.7724077328646749,
+      "Log loss at min 8\u20139": 0.46200415256260763
     },
     {
       "Model": "Minute 7\u201310 specialist (all + candles)",
-      "Brier (lower=better)": 0.16228435476583425,
-      "Log loss (lower=better)": 0.4803499239091538,
-      "Accuracy": 0.7464654349900252,
-      "Accuracy at min 8\u20139": 0.7680140597539543,
-      "Log loss at min 8\u20139": 0.4669016181245388
+      "Brier (lower=better)": 0.16158135040130453,
+      "Log loss (lower=better)": 0.4785981772011032,
+      "Accuracy": 0.7475622968580715,
+      "Accuracy at min 8\u20139": 0.773286467486819,
+      "Log loss at min 8\u20139": 0.4616726714644424
     }
   ],
-  "test_rows": 23058,
+  "test_rows": 23075,
   "conf_thr": {
     "1": {
       "0.80": null,
@@ -146,39 +146,39 @@
       "0.90": null
     },
     "3": {
-      "0.80": 0.76,
+      "0.80": 0.79,
       "0.85": null,
       "0.90": null
     },
     "4": {
       "0.80": 0.75,
-      "0.85": 0.85,
+      "0.85": 0.87,
       "0.90": null
     },
     "5": {
-      "0.80": 0.71,
-      "0.85": 0.83,
-      "0.90": 0.89
+      "0.80": 0.72,
+      "0.85": 0.82,
+      "0.90": 0.87
     },
     "6": {
       "0.80": 0.68,
-      "0.85": 0.76,
-      "0.90": 0.85
+      "0.85": 0.77,
+      "0.90": 0.84
     },
     "7": {
       "0.80": 0.68,
-      "0.85": 0.73,
-      "0.90": 0.82
+      "0.85": 0.74,
+      "0.90": 0.83
     },
     "8": {
       "0.80": 0.68,
       "0.85": 0.73,
-      "0.90": 0.8
+      "0.90": 0.81
     },
     "9": {
       "0.80": 0.68,
       "0.85": 0.73,
-      "0.90": 0.79
+      "0.90": 0.8
     },
     "10": {
       "0.80": 0.68,
@@ -211,273 +211,273 @@
       "Minute": 2,
       "Target": "80%",
       "Calls if odds \u2265": 0.82,
-      "Accuracy on unseen data": 0.821917808219178,
-      "Share of windows called": 0.042765084944346804,
-      "Calls tested": 73
+      "Accuracy on unseen data": 0.8285714285714286,
+      "Share of windows called": 0.041007615700058585,
+      "Calls tested": 70
     },
     {
       "Minute": 3,
       "Target": "80%",
-      "Calls if odds \u2265": 0.76,
-      "Accuracy on unseen data": 0.8539682539682539,
-      "Share of windows called": 0.18453427065026362,
-      "Calls tested": 315
+      "Calls if odds \u2265": 0.79,
+      "Accuracy on unseen data": 0.8651162790697674,
+      "Share of windows called": 0.1259519625073228,
+      "Calls tested": 215
     },
     {
       "Minute": 4,
       "Target": "80%",
       "Calls if odds \u2265": 0.75,
-      "Accuracy on unseen data": 0.8264642082429501,
-      "Share of windows called": 0.27006444053895723,
-      "Calls tested": 461
+      "Accuracy on unseen data": 0.8293216630196937,
+      "Share of windows called": 0.2677211482132396,
+      "Calls tested": 457
     },
     {
       "Minute": 4,
       "Target": "85%",
-      "Calls if odds \u2265": 0.85,
-      "Accuracy on unseen data": 0.9005847953216374,
-      "Share of windows called": 0.10017574692442882,
-      "Calls tested": 171
+      "Calls if odds \u2265": 0.87,
+      "Accuracy on unseen data": 0.9035087719298246,
+      "Share of windows called": 0.06678383128295255,
+      "Calls tested": 114
     },
     {
       "Minute": 5,
       "Target": "80%",
-      "Calls if odds \u2265": 0.71,
-      "Accuracy on unseen data": 0.8067114093959732,
-      "Share of windows called": 0.4364381956649092,
-      "Calls tested": 745
+      "Calls if odds \u2265": 0.72,
+      "Accuracy on unseen data": 0.8151862464183381,
+      "Share of windows called": 0.408904510837727,
+      "Calls tested": 698
     },
     {
       "Minute": 5,
       "Target": "85%",
-      "Calls if odds \u2265": 0.83,
-      "Accuracy on unseen data": 0.89,
-      "Share of windows called": 0.1757469244288225,
-      "Calls tested": 300
-    },
-    {
-      "Minute": 5,
-      "Target": "90%",
-      "Calls if odds \u2265": 0.89,
-      "Accuracy on unseen data": 0.9375,
-      "Share of windows called": 0.0843585237258348,
-      "Calls tested": 144
-    },
-    {
-      "Minute": 6,
-      "Target": "80%",
-      "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.8184584178498986,
-      "Share of windows called": 0.5776215582893967,
-      "Calls tested": 986
-    },
-    {
-      "Minute": 6,
-      "Target": "85%",
-      "Calls if odds \u2265": 0.76,
-      "Accuracy on unseen data": 0.8594202898550725,
-      "Share of windows called": 0.40421792618629176,
-      "Calls tested": 690
-    },
-    {
-      "Minute": 6,
-      "Target": "90%",
-      "Calls if odds \u2265": 0.85,
-      "Accuracy on unseen data": 0.9285714285714286,
-      "Share of windows called": 0.1968365553602812,
-      "Calls tested": 336
-    },
-    {
-      "Minute": 7,
-      "Target": "80%",
-      "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.8328584995251662,
-      "Share of windows called": 0.616871704745167,
-      "Calls tested": 1053
-    },
-    {
-      "Minute": 7,
-      "Target": "85%",
-      "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.8619102416570771,
-      "Share of windows called": 0.5090802577621558,
-      "Calls tested": 869
-    },
-    {
-      "Minute": 7,
-      "Target": "90%",
       "Calls if odds \u2265": 0.82,
-      "Accuracy on unseen data": 0.9264705882352942,
-      "Share of windows called": 0.3186877562975981,
-      "Calls tested": 544
+      "Accuracy on unseen data": 0.8580060422960725,
+      "Share of windows called": 0.19390743995313414,
+      "Calls tested": 331
+    },
+    {
+      "Minute": 5,
+      "Target": "90%",
+      "Calls if odds \u2265": 0.87,
+      "Accuracy on unseen data": 0.8983050847457628,
+      "Share of windows called": 0.10369068541300527,
+      "Calls tested": 177
+    },
+    {
+      "Minute": 6,
+      "Target": "80%",
+      "Calls if odds \u2265": 0.68,
+      "Accuracy on unseen data": 0.8221544715447154,
+      "Share of windows called": 0.5764499121265377,
+      "Calls tested": 984
+    },
+    {
+      "Minute": 6,
+      "Target": "85%",
+      "Calls if odds \u2265": 0.77,
+      "Accuracy on unseen data": 0.8616352201257862,
+      "Share of windows called": 0.37258347978910367,
+      "Calls tested": 636
+    },
+    {
+      "Minute": 6,
+      "Target": "90%",
+      "Calls if odds \u2265": 0.84,
+      "Accuracy on unseen data": 0.9095890410958904,
+      "Share of windows called": 0.21382542472173405,
+      "Calls tested": 365
+    },
+    {
+      "Minute": 7,
+      "Target": "80%",
+      "Calls if odds \u2265": 0.68,
+      "Accuracy on unseen data": 0.8350810295519543,
+      "Share of windows called": 0.6145284124194493,
+      "Calls tested": 1049
+    },
+    {
+      "Minute": 7,
+      "Target": "85%",
+      "Calls if odds \u2265": 0.74,
+      "Accuracy on unseen data": 0.8766626360338573,
+      "Share of windows called": 0.4844756883421207,
+      "Calls tested": 827
+    },
+    {
+      "Minute": 7,
+      "Target": "90%",
+      "Calls if odds \u2265": 0.83,
+      "Accuracy on unseen data": 0.9357429718875502,
+      "Share of windows called": 0.29173989455184535,
+      "Calls tested": 498
     },
     {
       "Minute": 8,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.8486439195100612,
-      "Share of windows called": 0.6695957820738138,
-      "Calls tested": 1143
+      "Accuracy on unseen data": 0.8524734982332155,
+      "Share of windows called": 0.6631517281780902,
+      "Calls tested": 1132
     },
     {
       "Minute": 8,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.8775510204081632,
-      "Share of windows called": 0.5741066198008201,
-      "Calls tested": 980
+      "Accuracy on unseen data": 0.8823529411764706,
+      "Share of windows called": 0.5676625659050967,
+      "Calls tested": 969
     },
     {
       "Minute": 8,
       "Target": "90%",
-      "Calls if odds \u2265": 0.8,
-      "Accuracy on unseen data": 0.9118825100133512,
-      "Share of windows called": 0.43878148799062683,
-      "Calls tested": 749
+      "Calls if odds \u2265": 0.81,
+      "Accuracy on unseen data": 0.9189944134078212,
+      "Share of windows called": 0.4194493263034564,
+      "Calls tested": 716
     },
     {
       "Minute": 9,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.854679802955665,
-      "Share of windows called": 0.7135325131810193,
-      "Calls tested": 1218
+      "Accuracy on unseen data": 0.857495881383855,
+      "Share of windows called": 0.7111892208553017,
+      "Calls tested": 1214
     },
     {
       "Minute": 9,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.8779123951537745,
+      "Accuracy on unseen data": 0.880708294501398,
       "Share of windows called": 0.6285881663737551,
       "Calls tested": 1073
     },
     {
       "Minute": 9,
       "Target": "90%",
-      "Calls if odds \u2265": 0.79,
-      "Accuracy on unseen data": 0.9029345372460497,
-      "Share of windows called": 0.5190392501464558,
-      "Calls tested": 886
+      "Calls if odds \u2265": 0.8,
+      "Accuracy on unseen data": 0.9114219114219114,
+      "Share of windows called": 0.5026362038664324,
+      "Calls tested": 858
     },
     {
       "Minute": 10,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.865909090909091,
-      "Share of windows called": 0.773286467486819,
-      "Calls tested": 1320
+      "Accuracy on unseen data": 0.870257966616085,
+      "Share of windows called": 0.7721148213239601,
+      "Calls tested": 1318
     },
     {
       "Minute": 10,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.8809917355371901,
-      "Share of windows called": 0.7088459285295841,
-      "Calls tested": 1210
+      "Accuracy on unseen data": 0.8856669428334715,
+      "Share of windows called": 0.7070884592852958,
+      "Calls tested": 1207
     },
     {
       "Minute": 10,
       "Target": "90%",
       "Calls if odds \u2265": 0.78,
-      "Accuracy on unseen data": 0.8924528301886793,
-      "Share of windows called": 0.6209724663151728,
-      "Calls tested": 1060
+      "Accuracy on unseen data": 0.8961284230406044,
+      "Share of windows called": 0.6203866432337434,
+      "Calls tested": 1059
     },
     {
       "Minute": 11,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.8883321403006442,
-      "Share of windows called": 0.8183948447568834,
-      "Calls tested": 1397
+      "Accuracy on unseen data": 0.8887293610911702,
+      "Share of windows called": 0.8160515524311658,
+      "Calls tested": 1393
     },
     {
       "Minute": 11,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.9142857142857143,
-      "Share of windows called": 0.7586408904510837,
-      "Calls tested": 1295
+      "Accuracy on unseen data": 0.9140866873065016,
+      "Share of windows called": 0.7568834212067955,
+      "Calls tested": 1292
     },
     {
       "Minute": 11,
       "Target": "90%",
       "Calls if odds \u2265": 0.78,
-      "Accuracy on unseen data": 0.9357876712328768,
-      "Share of windows called": 0.6842413591095489,
-      "Calls tested": 1168
+      "Accuracy on unseen data": 0.9369057908383751,
+      "Share of windows called": 0.6777973052138254,
+      "Calls tested": 1157
     },
     {
       "Minute": 12,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.914324880054832,
-      "Share of windows called": 0.8587404355503238,
-      "Calls tested": 1459
+      "Accuracy on unseen data": 0.9131920710868079,
+      "Share of windows called": 0.8605882352941177,
+      "Calls tested": 1463
     },
     {
       "Minute": 12,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.9326007326007326,
-      "Share of windows called": 0.8034137728075338,
-      "Calls tested": 1365
+      "Accuracy on unseen data": 0.9312362838332114,
+      "Share of windows called": 0.8041176470588235,
+      "Calls tested": 1367
     },
     {
       "Minute": 12,
       "Target": "90%",
       "Calls if odds \u2265": 0.78,
-      "Accuracy on unseen data": 0.9457547169811321,
-      "Share of windows called": 0.7486756915832843,
-      "Calls tested": 1272
+      "Accuracy on unseen data": 0.9457120377655389,
+      "Share of windows called": 0.7476470588235294,
+      "Calls tested": 1271
     },
     {
       "Minute": 13,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.94,
-      "Share of windows called": 0.8827238335435057,
-      "Calls tested": 1400
+      "Accuracy on unseen data": 0.9392423159399571,
+      "Share of windows called": 0.8815374921235035,
+      "Calls tested": 1399
     },
     {
       "Minute": 13,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.9506726457399103,
-      "Share of windows called": 0.8436317780580076,
-      "Calls tested": 1338
+      "Accuracy on unseen data": 0.949887808526552,
+      "Share of windows called": 0.8424700693131695,
+      "Calls tested": 1337
     },
     {
       "Minute": 13,
       "Target": "90%",
       "Calls if odds \u2265": 0.78,
-      "Accuracy on unseen data": 0.9586260733801717,
-      "Share of windows called": 0.8076923076923077,
-      "Calls tested": 1281
+      "Accuracy on unseen data": 0.9577464788732394,
+      "Share of windows called": 0.8052930056710775,
+      "Calls tested": 1278
     },
     {
       "Minute": 14,
       "Target": "80%",
       "Calls if odds \u2265": 0.68,
-      "Accuracy on unseen data": 0.9543478260869566,
-      "Share of windows called": 0.9236947791164659,
-      "Calls tested": 920
+      "Accuracy on unseen data": 0.9571734475374732,
+      "Share of windows called": 0.923837784371909,
+      "Calls tested": 934
     },
     {
       "Minute": 14,
       "Target": "85%",
       "Calls if odds \u2265": 0.73,
-      "Accuracy on unseen data": 0.9683257918552036,
-      "Share of windows called": 0.8875502008032129,
-      "Calls tested": 884
+      "Accuracy on unseen data": 0.9689922480620154,
+      "Share of windows called": 0.8931750741839762,
+      "Calls tested": 903
     },
     {
       "Minute": 14,
       "Target": "90%",
       "Calls if odds \u2265": 0.78,
-      "Accuracy on unseen data": 0.9726840855106889,
-      "Share of windows called": 0.8453815261044176,
-      "Calls tested": 842
+      "Accuracy on unseen data": 0.9733178654292344,
+      "Share of windows called": 0.8526211671612265,
+      "Calls tested": 862
     }
   ]
 }
